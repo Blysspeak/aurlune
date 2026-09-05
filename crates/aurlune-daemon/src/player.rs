@@ -1,1 +1,837 @@
+//! Player state machine (T024): stopped/playing/paused, the current track,
+//! queue-pop-or-shuffle selection (FR-012a), auto-advance on mpv `eof`, the
+//! playback journal, and restore on daemon start (FR-012).
+//!
+//! Scope decisions, spelled out so a later task does not have to
+//! re-derive them:
+//!
+//! - **No `Desktop` here.** [`crate::mpris::Desktop`] exists so *something*
+//!   can push `PropertiesChanged`/`Seeked`, but wiring a live
+//!   `DbusDesktop` would need a fully-constructed [`Player`] first (it
+//!   wraps a `PlayerControl`), while [`Player`] pushing updates through a
+//!   `Desktop` would need that `Desktop` first -- a straight circular
+//!   dependency. This task's own line only asks for "implement
+//!   `PlayerControl`" (inbound, mpris → player) and "feed notify.rs on
+//!   track change" (outbound notifications only); pushing mpris property
+//!   updates is left for whichever task wires `main.rs`/`control.rs`
+//!   together, where both a `Player` and a `Desktop` already coexist and
+//!   the cycle is trivially broken (dispatch calls the player, then the
+//!   desktop, never the other way around).
+//! - **`journal.rs` has no `stopped` outcome writer on purpose** (see its
+//!   own module doc), so [`Player::stop`] leaves the currently open
+//!   `play_events` row exactly as it is instead of inventing a write path
+//!   that file does not expose.
+//! - **`mpv.rs` exposes no raw "stop"/unload verb**, only
+//!   `loadfile`/`set_property`/`seek`/`observe_property` (T023's scope).
+//!   [`Player::stop`] approximates "stop" with `set_pause(true)` plus our
+//!   own `Stopped` bookkeeping rather than widening that module.
+//! - **Restore never touches mpv.** A freshly spawned mpv process always
+//!   starts with an empty playlist, no matter what `player_state` says, so
+//!   [`Player::start`] downgrades a persisted `playing` status to `paused`
+//!   and marks nothing as loaded (`PlayerInner::loaded_in_mpv`). The next
+//!   `play(None, ..)` reloads the restored track into mpv before resuming
+//!   it, instead of unpausing a session that was never given a file.
+//! - **The `queue` table is the only source of truth for the queue.**
+//!   There is no in-memory mirror: [`Player`] pops its head directly out
+//!   of SQLite on every advance, so nothing here can drift from what a
+//!   restart would see, and `queue.list`/`queue.add`/`queue.remove` (T025)
+//!   can read/write that table directly without going through this module
+//!   at all.
+//! - **No `rand` dependency.** [`random_index`] seeds a tiny splitmix64
+//!   step from wall-clock time, a per-process call counter and the pid;
+//!   FR-012a only asks for uniform randomness over the shuffle pool, not
+//!   cryptographic strength, so pulling in a crate for one call site was
+//!   not worth it.
+//! - **`PlayerControl`'s inbound methods fire-and-forget onto a spawned
+//!   task ([`Player::spawn_control`]).** `mpris.rs` requires every
+//!   `PlayerControl` future to be `Send + Sync`, but every inherent method
+//!   here touches sqlx, whose futures are `Send`-only, never `Sync` --
+//!   awaiting one directly inside a trait method taints that method's own
+//!   future the same way. Spawning the real work and returning
+//!   immediately breaks the taint: the trait method's future never awaits
+//!   anything but the (trivially `Sync`) act of spawning. This is why
+//!   [`Player`] carries its own `Weak<Player>` (`self_weak`, built via
+//!   `Arc::new_cyclic` in [`Player::start`]) -- a spawned task needs an
+//!   owned `Arc`, and `&self` alone cannot produce one. [`Player::snapshot`]
+//!   is the one exception: it never touches sqlx (only the in-memory
+//!   `inner` mutex), so it awaits its own result directly like a normal
+//!   method.
 
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, Utc};
+use mpris_server::PlaybackStatus;
+use serde_json::json;
+use sqlx::{Row, SqlitePool};
+use thiserror::Error;
+use tokio::sync::Mutex;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinHandle;
+
+use aurlune_core::catalogue::journal::{self, JournalError};
+use aurlune_core::catalogue::settings::{self, SettingsError};
+use aurlune_core::catalogue::tracks::{self, PoolFilter, TrackRow, TracksError};
+use aurlune_core::protocol::{LangClass, Track};
+
+use crate::mpris::{PlayerControl, PlayerSnapshot};
+use crate::mpv::{EndFileReason, LoadMode, Mpv, MpvError, MpvEvent};
+use crate::notify::{Notifier, TrackNotification};
+
+/// Failure performing a playback command.
+#[derive(Debug, Error)]
+pub enum PlayerError {
+    #[error("catalogue error: {0}")]
+    Tracks(#[from] TracksError),
+    #[error("journal error: {0}")]
+    Journal(#[from] JournalError),
+    #[error("settings error: {0}")]
+    Settings(#[from] SettingsError),
+    #[error("catalogue storage error: {0}")]
+    Storage(#[from] sqlx::Error),
+    #[error("mpv error: {0}")]
+    Mpv(#[from] MpvError),
+    #[error("queue is empty and the shuffle pool has no playable tracks")]
+    NothingToPlay,
+    #[error("track {0} not found in the catalogue")]
+    TrackNotFound(i64),
+    #[error("player_state.status holds a value outside its CHECK set: {0:?}")]
+    CorruptStatus(String),
+}
+
+/// In-memory playback state, protected by [`Player::inner`]'s mutex.
+struct PlayerInner {
+    status: PlaybackStatus,
+    current: Option<TrackRow>,
+    /// The open `play_events` row for `current`, if any (data-model.md:
+    /// `outcome` stays `NULL` while playing).
+    current_event_id: Option<i64>,
+    event_started_at: Option<DateTime<Utc>>,
+    /// Whether `current` has an actual `loadfile` sitting in the live mpv
+    /// session -- see the module doc's "Restore never touches mpv" note.
+    loaded_in_mpv: bool,
+    position_ms: i64,
+    volume: u8,
+    filter_non_russian: bool,
+    started_by: String,
+}
+
+/// `player_state`'s single row, as read back by [`load_persisted_state`].
+struct PersistedState {
+    current_track_id: Option<i64>,
+    current_position_ms: i64,
+    status: PlaybackStatus,
+    started_by: Option<String>,
+    filter_non_russian: bool,
+    volume: u8,
+}
+
+/// How [`Player::close_current`] closes the currently open `play_events`
+/// row; see [`journal::complete`]/[`journal::skip`].
+enum CloseOutcome {
+    Completed,
+    Skipped,
+}
+
+/// The player: owns mpv, the catalogue pool and desktop notifications, and
+/// serialises every command through one lock (deliberately -- playback is
+/// inherently one-at-a-time, and this makes every transition atomic with
+/// respect to every other).
+pub struct Player {
+    pool: SqlitePool,
+    mpv: Mpv,
+    notifier: Mutex<Box<dyn Notifier>>,
+    inner: Mutex<PlayerInner>,
+    /// See the module doc's "fire-and-forget" note: lets a `&self`
+    /// `PlayerControl` method reach an owned `Arc<Player>` to spawn work
+    /// on, without needing one passed in.
+    self_weak: Weak<Player>,
+}
+
+impl Player {
+    /// Restores in-memory state from `player_state`/`current_track_id`
+    /// (FR-012). See the module doc: this never touches mpv.
+    pub async fn start(
+        pool: SqlitePool,
+        mpv: Mpv,
+        notifier: Box<dyn Notifier>,
+    ) -> Result<Arc<Self>, PlayerError> {
+        let persisted = load_persisted_state(&pool).await?;
+        let current = match persisted.current_track_id {
+            Some(id) => tracks::by_id(&pool, id).await?,
+            None => None,
+        };
+        // A freshly spawned mpv has nothing loaded regardless of what was
+        // persisted; claiming `Playing` here would lie to every reader of
+        // `snapshot()` (see the module doc).
+        let status = match persisted.status {
+            PlaybackStatus::Playing => PlaybackStatus::Paused,
+            other => other,
+        };
+
+        Ok(Arc::new_cyclic(|weak| Player {
+            pool,
+            mpv,
+            notifier: Mutex::new(notifier),
+            inner: Mutex::new(PlayerInner {
+                status,
+                current,
+                current_event_id: None,
+                event_started_at: None,
+                loaded_in_mpv: false,
+                position_ms: persisted.current_position_ms,
+                volume: persisted.volume,
+                filter_non_russian: persisted.filter_non_russian,
+                started_by: persisted.started_by.unwrap_or_else(|| "auto".to_string()),
+            }),
+            self_weak: weak.clone(),
+        }))
+    }
+
+    /// See the module doc's "fire-and-forget" note. Upgrading `self_weak`
+    /// failing (the last `Arc<Player>` was dropped mid-call, e.g. daemon
+    /// shutdown racing an inbound mpris call) is not an error worth
+    /// logging -- there is nothing left to act on.
+    fn spawn_control<F, Fut>(&self, work: F)
+    where
+        F: FnOnce(Arc<Player>) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        if let Some(player) = self.self_weak.upgrade() {
+            tokio::spawn(work(player));
+        }
+    }
+
+    /// Spawns the background task turning mpv `end-file` (`eof`) events
+    /// into auto-advance (FR-012a; research.md R2's one-ahead scheme).
+    /// The returned handle holds no `Player` reference itself -- the task
+    /// keeps its own `Arc` clone alive -- so dropping the handle does not
+    /// stop it; callers that need a clean shutdown must abort it.
+    pub fn spawn_event_loop(self: &Arc<Self>) -> JoinHandle<()> {
+        let player = Arc::clone(self);
+        let mut events = player.mpv.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(MpvEvent::EndFile {
+                        reason: EndFileReason::Eof,
+                    }) => {
+                        if let Err(error) = player.auto_advance().await {
+                            tracing::warn!(%error, "auto-advance after eof failed");
+                        }
+                    }
+                    Ok(_other) => {}
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return,
+                }
+            }
+        })
+    }
+
+    /// `play {track_id?}`: no id resumes (or reloads a restored-but-never-
+    /// loaded track), or starts shuffle if stopped; an explicit id always
+    /// switches to that track, bypassing the shuffle filter entirely (it
+    /// never consults [`Self::select_next`]).
+    pub async fn play(&self, track_id: Option<i64>, source: &str) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().await;
+
+        if track_id.is_none() {
+            match inner.status {
+                PlaybackStatus::Playing => return Ok(()),
+                PlaybackStatus::Paused if inner.loaded_in_mpv => {
+                    self.mpv.set_pause(false).await?;
+                    inner.status = PlaybackStatus::Playing;
+                    inner.started_by = source.to_string();
+                    self.persist(&inner).await?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        let track = if let Some(id) = track_id {
+            tracks::by_id(&self.pool, id)
+                .await?
+                .ok_or(PlayerError::TrackNotFound(id))?
+        } else if inner.status == PlaybackStatus::Paused && !inner.loaded_in_mpv {
+            // Restored-but-never-loaded: replay the same track rather than
+            // shuffling to a different one out from under the user.
+            match inner.current.clone() {
+                Some(track) => track,
+                None => self
+                    .select_next(inner.filter_non_russian)
+                    .await?
+                    .ok_or(PlayerError::NothingToPlay)?,
+            }
+        } else {
+            self.select_next(inner.filter_non_russian)
+                .await?
+                .ok_or(PlayerError::NothingToPlay)?
+        };
+
+        if inner.current_event_id.is_some() {
+            self.close_current(&mut inner, CloseOutcome::Skipped)
+                .await?;
+        }
+        self.start_track(&mut inner, track, LoadMode::Replace, source)
+            .await
+    }
+
+    pub async fn pause(&self) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().await;
+        if inner.status != PlaybackStatus::Playing {
+            return Ok(());
+        }
+        self.mpv.set_pause(true).await?;
+        inner.status = PlaybackStatus::Paused;
+        self.persist(&inner).await?;
+        Ok(())
+    }
+
+    pub async fn toggle(&self, source: &str) -> Result<(), PlayerError> {
+        let status = self.inner.lock().await.status;
+        match status {
+            PlaybackStatus::Playing => self.pause().await,
+            PlaybackStatus::Paused | PlaybackStatus::Stopped => self.play(None, source).await,
+        }
+    }
+
+    pub async fn stop(&self) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().await;
+        if inner.status == PlaybackStatus::Stopped {
+            return Ok(());
+        }
+        self.mpv.set_pause(true).await?;
+        inner.status = PlaybackStatus::Stopped;
+        inner.current = None;
+        inner.current_event_id = None;
+        inner.event_started_at = None;
+        inner.loaded_in_mpv = false;
+        inner.position_ms = 0;
+        self.persist(&inner).await?;
+        Ok(())
+    }
+
+    /// `next`: marks the current track `skipped` and advances.
+    pub async fn next(&self, source: &str) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().await;
+        if inner.current_event_id.is_some() {
+            self.close_current(&mut inner, CloseOutcome::Skipped)
+                .await?;
+        }
+        self.advance_to_next_or_stop(&mut inner, source).await
+    }
+
+    /// `prev`: replays the track from the `play_events` row immediately
+    /// before the current one (any outcome), marking the current track
+    /// `skipped`. There is no separate "previous track" concept in
+    /// data-model.md beyond the journal, so this is what "before this one"
+    /// means here.
+    pub async fn prev(&self, source: &str) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().await;
+        let track_id = previous_track_id(&self.pool, inner.current_event_id)
+            .await?
+            .ok_or(PlayerError::NothingToPlay)?;
+
+        if inner.current_event_id.is_some() {
+            self.close_current(&mut inner, CloseOutcome::Skipped)
+                .await?;
+        }
+        let track = tracks::by_id(&self.pool, track_id)
+            .await?
+            .ok_or(PlayerError::TrackNotFound(track_id))?;
+        self.start_track(&mut inner, track, LoadMode::Replace, source)
+            .await
+    }
+
+    pub async fn seek_relative(&self, offset_ms: i64) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().await;
+        if inner.current.is_none() {
+            return Ok(());
+        }
+        self.mpv.seek(offset_ms as f64 / 1000.0, "relative").await?;
+        inner.position_ms = (inner.position_ms + offset_ms).max(0);
+        self.persist(&inner).await?;
+        Ok(())
+    }
+
+    /// `mpris` `SetPosition`: ignores a stale `track_id` (the MPRIS spec's
+    /// own contract for a race between a seek and a track change) instead
+    /// of erroring.
+    pub async fn seek_absolute(&self, track_id: i64, position_ms: i64) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().await;
+        let matches_current = matches!(&inner.current, Some(track) if track.id == track_id);
+        if !matches_current {
+            return Ok(());
+        }
+        self.mpv
+            .seek(position_ms as f64 / 1000.0, "absolute")
+            .await?;
+        inner.position_ms = position_ms.max(0);
+        self.persist(&inner).await?;
+        Ok(())
+    }
+
+    pub async fn set_volume(&self, level: u8) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().await;
+        let clamped = level.min(100);
+        self.mpv
+            .set_property("volume", json!(f64::from(clamped)))
+            .await?;
+        inner.volume = clamped;
+        self.persist(&inner).await?;
+        Ok(())
+    }
+
+    pub async fn snapshot(&self) -> PlayerSnapshot {
+        let inner = self.inner.lock().await;
+        PlayerSnapshot {
+            status: inner.status,
+            track: inner.current.as_ref().map(track_row_to_protocol),
+            position_ms: inner.position_ms,
+            volume: inner.volume,
+        }
+    }
+
+    /// Reacts to mpv's `end-file` (`eof`): closes the current track as
+    /// `completed` and advances -- the one-ahead `append-play` path (see
+    /// [`Self::advance_to_next_or_stop`]).
+    async fn auto_advance(&self) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().await;
+        if inner.current_event_id.is_some() {
+            self.close_current(&mut inner, CloseOutcome::Completed)
+                .await?;
+        }
+        self.advance_to_next_or_stop(&mut inner, "auto").await
+    }
+
+    /// Shared tail of [`Self::next`] and [`Self::auto_advance`]: pick the
+    /// next track (queue, else shuffle) and load it, or fall back to
+    /// `Stopped` when nothing is playable -- an empty catalogue/queue is a
+    /// normal state, not an error worth surfacing to the caller.
+    async fn advance_to_next_or_stop(
+        &self,
+        inner: &mut PlayerInner,
+        source: &str,
+    ) -> Result<(), PlayerError> {
+        match self.select_next(inner.filter_non_russian).await? {
+            Some(track) => {
+                // Only the eof-triggered auto-advance gets the gapless
+                // one-ahead `append-play` scheme (research.md R2); a
+                // manual next/prev/play is an explicit switch, not a
+                // continuation, so a plain replace is enough.
+                let mode = if source == "auto" {
+                    LoadMode::AppendPlay
+                } else {
+                    LoadMode::Replace
+                };
+                self.start_track(inner, track, mode, source).await
+            }
+            None => {
+                inner.status = PlaybackStatus::Stopped;
+                inner.current = None;
+                inner.current_event_id = None;
+                inner.event_started_at = None;
+                inner.loaded_in_mpv = false;
+                inner.position_ms = 0;
+                self.persist(inner).await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Queue pop, else uniformly-random shuffle from `pool(filter)`
+    /// (FR-012a). A queued track with no file (or since removed from the
+    /// catalogue) is dropped and the queue keeps draining rather than
+    /// failing the whole selection.
+    async fn select_next(&self, filter_non_russian: bool) -> Result<Option<TrackRow>, PlayerError> {
+        loop {
+            let Some(track_id) = pop_queue_head(&self.pool).await? else {
+                break;
+            };
+            if let Some(track) = tracks::by_id(&self.pool, track_id).await?
+                && track.file_path.is_some()
+            {
+                return Ok(Some(track));
+            }
+        }
+
+        let filter = PoolFilter {
+            lang: filter_non_russian.then_some(LangClass::Other),
+        };
+        let candidates = tracks::pool(&self.pool, filter).await?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let index = random_index(candidates.len());
+        Ok(candidates.into_iter().nth(index))
+    }
+
+    /// Loads `track` into mpv, opens its `play_events` row, and updates
+    /// every piece of state a track change touches (persisted state,
+    /// desktop notification). Assumes the caller already closed whatever
+    /// was open before (or that nothing was).
+    async fn start_track(
+        &self,
+        inner: &mut PlayerInner,
+        track: TrackRow,
+        mode: LoadMode,
+        source: &str,
+    ) -> Result<(), PlayerError> {
+        let Some(relative_path) = track.file_path.clone() else {
+            return Err(PlayerError::TrackNotFound(track.id));
+        };
+        let collection_root = settings::get_collection_root(&self.pool).await?;
+        let absolute_path = collection_root.join(relative_path);
+        let absolute_path = absolute_path.to_string_lossy().into_owned();
+
+        self.mpv.loadfile(&absolute_path, mode).await?;
+
+        let now = Utc::now();
+        let event_id = journal::start(&self.pool, track.id, source, now).await?;
+
+        inner.current_event_id = Some(event_id);
+        inner.event_started_at = Some(now);
+        inner.loaded_in_mpv = true;
+        inner.position_ms = 0;
+        inner.status = PlaybackStatus::Playing;
+        inner.started_by = source.to_string();
+        inner.current = Some(track.clone());
+
+        self.persist(inner).await?;
+        self.push_track_notification(&track).await;
+
+        Ok(())
+    }
+
+    /// Closes the currently open `play_events` row (if any) with
+    /// `outcome`. A no-op when nothing is open (e.g. right after
+    /// [`Self::stop`], whose own doc explains why it leaves its row open).
+    async fn close_current(
+        &self,
+        inner: &mut PlayerInner,
+        outcome: CloseOutcome,
+    ) -> Result<(), PlayerError> {
+        let Some(event_id) = inner.current_event_id else {
+            return Ok(());
+        };
+        let started_at = inner.event_started_at.unwrap_or_else(Utc::now);
+        let now = Utc::now();
+        let elapsed_ms = (now - started_at).num_milliseconds().max(0);
+        match outcome {
+            CloseOutcome::Completed => {
+                journal::complete(&self.pool, event_id, now, elapsed_ms).await?
+            }
+            CloseOutcome::Skipped => journal::skip(&self.pool, event_id, now, elapsed_ms).await?,
+        };
+        Ok(())
+    }
+
+    /// Writes every field of `player_state`'s single row that this module
+    /// owns (FR-012's restore reads these back in [`Player::start`]).
+    async fn persist(&self, inner: &PlayerInner) -> Result<(), PlayerError> {
+        let current_track_id = inner.current.as_ref().map(|track| track.id);
+        let paused_at = (inner.status == PlaybackStatus::Paused).then(|| Utc::now().to_rfc3339());
+        sqlx::query(
+            "UPDATE player_state SET current_track_id = ?, current_position_ms = ?, \
+             status = ?, started_by = ?, paused_at = ?, filter_non_russian = ?, volume = ? \
+             WHERE id = 1",
+        )
+        .bind(current_track_id)
+        .bind(inner.position_ms)
+        .bind(status_to_sql(inner.status))
+        .bind(&inner.started_by)
+        .bind(paused_at)
+        .bind(inner.filter_non_russian)
+        .bind(i64::from(inner.volume))
+        .execute(&self.pool)
+        .await
+        .map_err(PlayerError::Storage)?;
+        Ok(())
+    }
+
+    /// Best-effort desktop notification on a track change (T027's
+    /// [`Notifier`]) -- never a reason to fail the playback command that
+    /// triggered it.
+    async fn push_track_notification(&self, track: &TrackRow) {
+        let notification = TrackNotification::new(
+            track.title.clone(),
+            track.artists.join(", "),
+            track.album.clone(),
+            None,
+        );
+        let mut notifier = self.notifier.lock().await;
+        if let Err(error) = notifier.notify(&notification) {
+            tracing::warn!(%error, "failed to show desktop notification for track change");
+        }
+    }
+}
+
+/// Bridges mpris-server's inbound calls to [`Player`]'s own richer,
+/// `Result`-returning API: mpris methods return `()` (mpris-server's own
+/// contract, `mpris.rs`'s `PlayerControl`), so every failure here is
+/// logged and swallowed rather than surfaced -- there is no mpris error
+/// channel to put it on.
+impl PlayerControl for Player {
+    async fn play(&self) {
+        self.spawn_control(|player| async move {
+            if let Err(error) = Player::play(&player, None, "mpris").await {
+                tracing::warn!(%error, "mpris play failed");
+            }
+        });
+    }
+
+    async fn pause(&self) {
+        self.spawn_control(|player| async move {
+            if let Err(error) = Player::pause(&player).await {
+                tracing::warn!(%error, "mpris pause failed");
+            }
+        });
+    }
+
+    async fn play_pause(&self) {
+        self.spawn_control(|player| async move {
+            if let Err(error) = Player::toggle(&player, "mpris").await {
+                tracing::warn!(%error, "mpris play_pause failed");
+            }
+        });
+    }
+
+    async fn stop(&self) {
+        self.spawn_control(|player| async move {
+            if let Err(error) = Player::stop(&player).await {
+                tracing::warn!(%error, "mpris stop failed");
+            }
+        });
+    }
+
+    async fn next(&self) {
+        self.spawn_control(|player| async move {
+            if let Err(error) = Player::next(&player, "mpris").await {
+                tracing::warn!(%error, "mpris next failed");
+            }
+        });
+    }
+
+    async fn previous(&self) {
+        self.spawn_control(|player| async move {
+            if let Err(error) = Player::prev(&player, "mpris").await {
+                tracing::warn!(%error, "mpris previous failed");
+            }
+        });
+    }
+
+    async fn seek_by(&self, offset_ms: i64) {
+        self.spawn_control(move |player| async move {
+            if let Err(error) = Player::seek_relative(&player, offset_ms).await {
+                tracing::warn!(%error, "mpris seek failed");
+            }
+        });
+    }
+
+    async fn set_position(&self, track_id: i64, position_ms: i64) {
+        self.spawn_control(move |player| async move {
+            if let Err(error) = Player::seek_absolute(&player, track_id, position_ms).await {
+                tracing::warn!(%error, "mpris set_position failed");
+            }
+        });
+    }
+
+    async fn set_volume(&self, volume: u8) {
+        self.spawn_control(move |player| async move {
+            if let Err(error) = Player::set_volume(&player, volume).await {
+                tracing::warn!(%error, "mpris set_volume failed");
+            }
+        });
+    }
+
+    async fn snapshot(&self) -> PlayerSnapshot {
+        Player::snapshot(self).await
+    }
+}
+
+fn status_to_sql(status: PlaybackStatus) -> &'static str {
+    match status {
+        PlaybackStatus::Playing => "playing",
+        PlaybackStatus::Paused => "paused",
+        PlaybackStatus::Stopped => "stopped",
+    }
+}
+
+fn status_from_sql(raw: &str) -> Result<PlaybackStatus, PlayerError> {
+    match raw {
+        "playing" => Ok(PlaybackStatus::Playing),
+        "paused" => Ok(PlaybackStatus::Paused),
+        "stopped" => Ok(PlaybackStatus::Stopped),
+        other => Err(PlayerError::CorruptStatus(other.to_string())),
+    }
+}
+
+/// Reads `player_state`'s single row (`id = 1`, guaranteed by the schema's
+/// migration and CHECK constraint).
+async fn load_persisted_state(pool: &SqlitePool) -> Result<PersistedState, PlayerError> {
+    let row = sqlx::query(
+        "SELECT current_track_id, current_position_ms, status, started_by, \
+         filter_non_russian, volume FROM player_state WHERE id = 1",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(PlayerError::Storage)?;
+
+    let status_raw: String = row.try_get("status").map_err(PlayerError::Storage)?;
+    let status = status_from_sql(&status_raw)?;
+    let volume_raw: i64 = row.try_get("volume").map_err(PlayerError::Storage)?;
+
+    Ok(PersistedState {
+        current_track_id: row
+            .try_get("current_track_id")
+            .map_err(PlayerError::Storage)?,
+        current_position_ms: row
+            .try_get("current_position_ms")
+            .map_err(PlayerError::Storage)?,
+        status,
+        started_by: row.try_get("started_by").map_err(PlayerError::Storage)?,
+        filter_non_russian: row
+            .try_get("filter_non_russian")
+            .map_err(PlayerError::Storage)?,
+        volume: u8::try_from(volume_raw).unwrap_or(100),
+    })
+}
+
+/// Pops the lowest `position` row off `queue`, keeping the remaining
+/// positions dense (data-model.md: "dense, 0-based").
+async fn pop_queue_head(pool: &SqlitePool) -> Result<Option<i64>, sqlx::Error> {
+    let row = sqlx::query("SELECT position, track_id FROM queue ORDER BY position LIMIT 1")
+        .fetch_optional(pool)
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let position: i64 = row.try_get("position")?;
+    let track_id: i64 = row.try_get("track_id")?;
+
+    sqlx::query("DELETE FROM queue WHERE position = ?")
+        .bind(position)
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE queue SET position = position - 1 WHERE position > ?")
+        .bind(position)
+        .execute(pool)
+        .await?;
+
+    Ok(Some(track_id))
+}
+
+/// The `track_id` of the most recent `play_events` row other than
+/// `exclude_event_id`, used by [`Player::prev`].
+async fn previous_track_id(
+    pool: &SqlitePool,
+    exclude_event_id: Option<i64>,
+) -> Result<Option<i64>, sqlx::Error> {
+    let row =
+        sqlx::query("SELECT track_id FROM play_events WHERE id != ? ORDER BY id DESC LIMIT 1")
+            .bind(exclude_event_id.unwrap_or(-1))
+            .fetch_optional(pool)
+            .await?;
+    row.map(|row| row.try_get::<i64, _>("track_id")).transpose()
+}
+
+/// Picks a uniformly random index in `0..len`; `len == 0` returns `0`
+/// (callers must check emptiness themselves -- this never divides by
+/// zero). See the module doc for why there is no `rand` dependency.
+fn random_index(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed);
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let nanos = elapsed
+        .as_secs()
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(u64::from(elapsed.subsec_nanos()));
+    let seed = nanos ^ calls.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(std::process::id());
+    (splitmix64(seed) % len as u64) as usize
+}
+
+/// splitmix64 (Vigna): a small, fast, well-mixed PRNG step used only to
+/// spread [`random_index`]'s seed -- not a security primitive.
+fn splitmix64(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Maps a catalogue row to the control-protocol `track` DTO. `cover_path`
+/// is always `None` here -- resolving the cached cover file belongs to
+/// whichever task wires that cache into the control protocol, not to this
+/// module.
+fn track_row_to_protocol(row: &TrackRow) -> Track {
+    Track {
+        id: row.id,
+        album_id: row.album_id,
+        title: row.title.clone(),
+        artists: row.artists.clone(),
+        album: row.album.clone(),
+        genre: row.genre.clone(),
+        year: row.year,
+        duration_ms: row.duration_ms.unwrap_or(0),
+        explicit: row.explicit,
+        has_lyrics: row.has_lyrics,
+        lang: row.effective_lang(),
+        liked: row.liked,
+        source: row.source,
+        file_present: row.file_path.is_some(),
+        cover_path: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_round_trips_through_its_sql_encoding() {
+        for status in [
+            PlaybackStatus::Playing,
+            PlaybackStatus::Paused,
+            PlaybackStatus::Stopped,
+        ] {
+            let raw = status_to_sql(status);
+            assert_eq!(status_from_sql(raw).expect("known status parses"), status);
+        }
+    }
+
+    #[test]
+    fn corrupt_status_text_is_reported_not_panicked_on() {
+        let err = status_from_sql("dancing").expect_err("unknown status must error");
+        assert!(matches!(err, PlayerError::CorruptStatus(text) if text == "dancing"));
+    }
+
+    #[test]
+    fn random_index_never_panics_on_an_empty_pool() {
+        assert_eq!(random_index(0), 0);
+    }
+
+    #[test]
+    fn random_index_always_lands_inside_bounds() {
+        for len in [1usize, 2, 7, 64] {
+            for _ in 0..200 {
+                let index = random_index(len);
+                assert!(index < len, "index {index} out of bounds for len {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn random_index_is_always_zero_for_a_single_candidate() {
+        for _ in 0..50 {
+            assert_eq!(random_index(1), 0);
+        }
+    }
+}

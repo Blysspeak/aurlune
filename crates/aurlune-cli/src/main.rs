@@ -1,7 +1,10 @@
-//! `lune`: the CLI client for `aurluned` (contracts/cli.md). This build
-//! wires only the two commands Phase 3/US1 needs (`sync`, `status`); every
-//! other row of the contract's table lands with its own task and extends
-//! [`SubCommand`] the same way.
+//! `lune`: the CLI client for `aurluned` (contracts/cli.md). Phase 3/US1
+//! wired `sync` and `status`; T029 adds `daemon install|start|stop|status`
+//! (`commands::daemon`, systemd user unit management -- no control socket
+//! involved); T028 adds `play`/`pause`/`toggle`/`stop`/`next`/`prev`/`now`
+//! (`commands::play`, one control-socket command each). Every other row of
+//! the contract's table lands with its own task and extends [`SubCommand`]
+//! the same way.
 
 mod client;
 mod commands;
@@ -11,6 +14,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+
+use commands::daemon::DaemonCommand;
 
 /// Global flags apply to every subcommand (contracts/cli.md: "Global
 /// flags: `--json`, `--socket <path>`").
@@ -35,6 +40,29 @@ enum SubCommand {
     Sync,
     /// Print daemon/mpv/filter/disk/token status.
     Status,
+    /// Manage the `aurluned` systemd user service (install the unit,
+    /// start/stop it, or ask systemd for its status).
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommand,
+    },
+    /// Resume, start shuffle, or play a specific track by id.
+    Play {
+        /// Track id to play; omit to resume or start shuffle.
+        id: Option<i64>,
+    },
+    /// Pause playback.
+    Pause,
+    /// Toggle play/pause.
+    Toggle,
+    /// Stop playback.
+    Stop,
+    /// Skip to the next track.
+    Next,
+    /// Go back to the previous track.
+    Prev,
+    /// Show what is currently playing.
+    Now,
 }
 
 #[tokio::main]
@@ -48,5 +76,13 @@ async fn main() -> ExitCode {
     match cli.command {
         SubCommand::Sync => commands::sync::run(socket_path, cli.json).await,
         SubCommand::Status => commands::status::run(socket_path, cli.json).await,
+        SubCommand::Daemon { action } => commands::daemon::run(action).await,
+        SubCommand::Play { id } => commands::play::play(socket_path, cli.json, id).await,
+        SubCommand::Pause => commands::play::pause(socket_path, cli.json).await,
+        SubCommand::Toggle => commands::play::toggle(socket_path, cli.json).await,
+        SubCommand::Stop => commands::play::stop(socket_path, cli.json).await,
+        SubCommand::Next => commands::play::next(socket_path, cli.json).await,
+        SubCommand::Prev => commands::play::prev(socket_path, cli.json).await,
+        SubCommand::Now => commands::play::now(socket_path, cli.json).await,
     }
 }

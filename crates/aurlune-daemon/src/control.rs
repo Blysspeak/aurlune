@@ -2,11 +2,18 @@
 //! newline-delimited JSON request loop and dispatch to `aurlune-core`
 //! (contracts/control-protocol.md).
 //!
-//! T020 scope only: `ping`, `status`, `sync.run`, `sync.status` and
-//! `subscribe` (events limited to `sync`, the only progress source that
-//! exists before mpv/player land in T023-T025). Every other `Command`
-//! variant is wire-valid (protocol.rs already parses it) but this build
-//! cannot service it yet, so dispatch answers those with a single, honest
+//! T020 wired `ping`, `status`, `sync.run`, `sync.status` and `subscribe`
+//! (events limited to `sync`, the only progress source that existed before
+//! mpv/player landed). T025 adds `play`/`pause`/`toggle`/`stop`/`next`/
+//! `prev`/`seek`/`volume`/`state` (all dispatched onto `player::Player`,
+//! wired in from `main.rs` through [`DaemonConfig::player`]) and the
+//! `queue.*` family (plain SQL against the `queue` table -- there is no
+//! `aurlune-core` queue module to call into yet, see [`queue_items`]'s
+//! doc), plus `track`/`state`/`queue` on `subscribe` (see
+//! [`publish_events_for`]'s doc for exactly which commands raise which
+//! event, and its one known gap). Every other `Command` variant is
+//! wire-valid (protocol.rs already parses it) but this build cannot
+//! service it yet, so dispatch answers those with a single, honest
 //! placeholder error rather than refusing to compile or panicking on an
 //! unmatched arm -- see [`dispatch`]'s doc.
 //!
@@ -24,6 +31,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use chrono::Utc;
+use mpris_server::PlaybackStatus;
 use rustix::fs::FlockOperation;
 use rustix::io::Errno;
 use serde_json::{Value, json};
@@ -34,20 +43,28 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 
+use aurlune_core::catalogue::tracks::{self, TrackRow, TracksError};
 use aurlune_core::protocol::{
-    ClientKind, Command, ErrorCode, ErrorPayload, Event, EventKind, Request, Response,
+    ClientKind, Command, ErrorCode, ErrorPayload, Event, EventKind, Request, Response, Track,
 };
 use aurlune_core::sync::runner::{SyncOutcome, SyncProgress, SyncRunner, Trigger};
 
+use crate::player::{Player, PlayerError};
+
 /// Everything [`serve`] needs to start the daemon: the two runtime paths
-/// it owns exclusively, an already-open catalogue pool and an already-built
+/// it owns exclusively, an already-open catalogue pool, an already-built
 /// [`SyncRunner`] (production wires the real Yandex API; tests point it at
-/// a local `wiremock` server -- see `tests/control_flow.rs`).
+/// a local `wiremock` server -- see `tests/control_flow.rs`) and an
+/// already-started [`Player`] (production wires a real `mpv` session;
+/// tests point its `Mpv` handle at a fake IPC socket -- see
+/// `tests/control_flow.rs`'s own fake-mpv helper, the same shape
+/// `tests/player_flow.rs` uses).
 pub struct DaemonConfig {
     pub socket_path: PathBuf,
     pub lock_path: PathBuf,
     pub pool: SqlitePool,
     pub sync_runner: Arc<SyncRunner>,
+    pub player: Arc<Player>,
 }
 
 /// Failure starting the daemon. `serve` returns one of these instead of
@@ -93,11 +110,16 @@ pub enum DaemonError {
 }
 
 /// Shared, read-only-after-construction state handed to every connection
-/// task.
+/// task. `event_bus` is this build's one channel for `track`/`state`/
+/// `queue` (everything `subscribe` can ask for besides `sync`, which keeps
+/// using `sync_runner`'s own broadcast channel) -- see
+/// [`publish_events_for`].
 struct AppState {
     pool: SqlitePool,
     sync_runner: Arc<SyncRunner>,
+    player: Arc<Player>,
     started_at: Instant,
+    event_bus: broadcast::Sender<Event>,
 }
 
 /// Acquires the daemon lock, binds the control socket, then accepts
@@ -109,10 +131,18 @@ pub async fn serve(config: DaemonConfig) -> Result<(), DaemonError> {
     let _lock = acquire_lock(&config.lock_path)?;
     let listener = bind_socket(&config.socket_path)?;
 
+    // `_first_event_receiver`'s only job is keeping the channel alive past
+    // `serve`'s own scope pointlessly -- `event_bus` (the `Sender` half,
+    // cloned into `AppState`) is what actually keeps it alive; every real
+    // receiver comes later from a `subscribe` request.
+    let (event_bus, _first_event_receiver) = broadcast::channel(64);
+
     let state = Arc::new(AppState {
         pool: config.pool,
         sync_runner: config.sync_runner,
+        player: config.player,
         started_at: Instant::now(),
+        event_bus,
     });
 
     tracing::info!(socket = %config.socket_path.display(), "aurluned listening");
@@ -213,19 +243,27 @@ async fn handle_connection(stream: UnixStream, state: Arc<AppState>) {
         };
 
         if let Command::Subscribe(args) = &request.command {
-            // Subscribe to the broadcast channel before acking, so no event
-            // sent between "client received the ack" and "server started
-            // listening" can be missed.
+            // Subscribe to both broadcast channels before acking, so no
+            // event sent between "client received the ack" and "server
+            // started listening" can be missed.
             let sync_receiver = args
                 .events
                 .contains(&EventKind::Sync)
                 .then(|| state.sync_runner.subscribe());
+            let requested_general: Vec<EventKind> = args
+                .events
+                .iter()
+                .copied()
+                .filter(|kind| *kind != EventKind::Sync)
+                .collect();
+            let general_receiver = (!requested_general.is_empty())
+                .then(|| (requested_general, state.event_bus.subscribe()));
 
             let ack = Response::ok(request.id, json!({}));
             if !write_response(&mut writer, &ack).await {
                 return;
             }
-            stream_events(&mut writer, &mut reader, sync_receiver).await;
+            stream_events(&mut writer, &mut reader, sync_receiver, general_receiver).await;
             return;
         }
 
@@ -268,9 +306,11 @@ async fn write_line<T: serde::Serialize>(writer: &mut OwnedWriteHalf, value: &T)
 }
 
 /// Every `cmd` this build answers with real data; anything else falls
-/// through to the placeholder below.
+/// through to the placeholder below. Playback/queue commands additionally
+/// raise `track`/`state`/`queue` events on success (never on error --
+/// a rejected command changed nothing) via [`publish_events_for`].
 async fn dispatch(request: &Request, state: &Arc<AppState>) -> Response {
-    match &request.command {
+    let response = match &request.command {
         Command::Ping => Response::ok(
             request.id,
             json!({
@@ -281,16 +321,84 @@ async fn dispatch(request: &Request, state: &Arc<AppState>) -> Response {
         Command::Status => status_response(request.id, state).await,
         Command::SyncRun => sync_run_response(request.id, &request.client, state).await,
         Command::SyncStatus => sync_status_response(request.id, state).await,
+        Command::State => state_response(request.id, state).await,
+        Command::Play(args) => {
+            match state
+                .player
+                .play(args.track_id, &request.client.to_string())
+                .await
+            {
+                Ok(()) => state_response(request.id, state).await,
+                Err(error) => player_error_response(request.id, "play", error),
+            }
+        }
+        Command::Pause => match state.player.pause().await {
+            Ok(()) => state_response(request.id, state).await,
+            Err(error) => player_error_response(request.id, "pause", error),
+        },
+        Command::Toggle => match state.player.toggle(&request.client.to_string()).await {
+            Ok(()) => state_response(request.id, state).await,
+            Err(error) => player_error_response(request.id, "toggle", error),
+        },
+        Command::Stop => match state.player.stop().await {
+            Ok(()) => state_response(request.id, state).await,
+            Err(error) => player_error_response(request.id, "stop", error),
+        },
+        Command::Next => match state.player.next(&request.client.to_string()).await {
+            Ok(()) => state_response(request.id, state).await,
+            Err(error) => player_error_response(request.id, "next", error),
+        },
+        Command::Prev => match state.player.prev(&request.client.to_string()).await {
+            Ok(()) => state_response(request.id, state).await,
+            Err(error) => player_error_response(request.id, "prev", error),
+        },
+        Command::Seek(args) => seek_response(request.id, args.position_ms, state).await,
+        Command::Volume(args) => match state.player.set_volume(args.level).await {
+            Ok(()) => state_response(request.id, state).await,
+            Err(error) => player_error_response(request.id, "volume", error),
+        },
+        Command::QueueList => queue_list_response(request.id, &state.pool).await,
+        Command::QueueAdd(args) => {
+            match queue_add(&state.pool, &args.track_ids, &request.client.to_string()).await {
+                Ok(()) => queue_list_response(request.id, &state.pool).await,
+                Err(error) => queue_error_response(request.id, error),
+            }
+        }
+        Command::QueueRemove(args) => match queue_remove(&state.pool, args.position).await {
+            Ok(()) => queue_list_response(request.id, &state.pool).await,
+            Err(error) => queue_error_response(request.id, error),
+        },
+        Command::QueueClear => match queue_clear(&state.pool).await {
+            Ok(()) => Response::ok(request.id, json!({})),
+            Err(error) => {
+                tracing::error!(%error, "queue.clear failed");
+                Response::err(
+                    request.id,
+                    ErrorPayload {
+                        code: ErrorCode::DaemonBusy,
+                        message: format!("queue.clear failed: {error}"),
+                        need: None,
+                        free: None,
+                    },
+                )
+            }
+        },
         _ => not_implemented_response(request.id),
+    };
+
+    if response.ok {
+        publish_events_for(&request.command, &response, state).await;
     }
+    response
 }
 
-/// Every `Command` this build has not wired yet (play/pause/.../facets/...
-/// -- Phase 4 onward per tasks.md). The closed `ErrorCode` set
-/// (contracts/control-protocol.md's `Errors:` line) has no dedicated
-/// "not implemented" code; `bad_args` is the least-wrong existing one for
-/// "this daemon build cannot service this request", named honestly in the
-/// message rather than silently reused as if it meant something else.
+/// Every `Command` this build has not wired yet (search/like/download/
+/// filter/lang/facets/profile/history/feedback -- Phase 5/6/8 per
+/// tasks.md). The closed `ErrorCode` set (contracts/control-protocol.md's
+/// `Errors:` line) has no dedicated "not implemented" code; `bad_args` is
+/// the least-wrong existing one for "this daemon build cannot service this
+/// request", named honestly in the message rather than silently reused as
+/// if it meant something else.
 fn not_implemented_response(id: u64) -> Response {
     Response::err(
         id,
@@ -442,24 +550,385 @@ async fn last_sync_run(pool: &SqlitePool) -> Result<Option<Value>, sqlx::Error> 
     })))
 }
 
+/// `state`'s response body, shared by `state` itself and every playback
+/// command that answers with the post-command state
+/// (contracts/control-protocol.md: `play`/`pause`/`toggle`/`stop`/`next`/
+/// `prev`/`seek`/`volume` all list `state` as their `data`).
+async fn state_response(id: u64, state: &Arc<AppState>) -> Response {
+    match state_data(state).await {
+        Ok(data) => Response::ok(id, data),
+        Err(error) => {
+            tracing::error!(%error, "state: reading player_state/queue failed");
+            Response::err(
+                id,
+                ErrorPayload {
+                    code: ErrorCode::DaemonBusy,
+                    message: format!("failed to read player state: {error}"),
+                    need: None,
+                    free: None,
+                },
+            )
+        }
+    }
+}
+
+/// Builds `{status, track, position_ms, duration_ms, started_by,
+/// filter_non_russian, queue_len, volume}`: [`Player::snapshot`] for the
+/// in-memory half (status/track/position/volume), one `player_state` row
+/// for `started_by`/`filter_non_russian` (persisted by every
+/// `Player::persist` call, so this is never stale by more than the command
+/// that just ran), and `COUNT(*)` on `queue`.
+async fn state_data(state: &Arc<AppState>) -> Result<Value, sqlx::Error> {
+    let snapshot = state.player.snapshot().await;
+
+    let row = sqlx::query("SELECT started_by, filter_non_russian FROM player_state WHERE id = 1")
+        .fetch_one(&state.pool)
+        .await?;
+    let started_by: Option<String> = row.try_get("started_by")?;
+    let filter_non_russian = row.try_get::<i64, _>("filter_non_russian")? != 0;
+    let queue_len: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM queue")
+        .fetch_one(&state.pool)
+        .await?;
+
+    let duration_ms = snapshot
+        .track
+        .as_ref()
+        .map(|track| track.duration_ms)
+        .unwrap_or(0);
+
+    Ok(json!({
+        "status": playback_status_label(snapshot.status),
+        "track": snapshot.track,
+        "position_ms": snapshot.position_ms,
+        "duration_ms": duration_ms,
+        "started_by": started_by.unwrap_or_else(|| "auto".to_string()),
+        "filter_non_russian": filter_non_russian,
+        "queue_len": queue_len,
+        "volume": snapshot.volume,
+    }))
+}
+
+fn playback_status_label(status: PlaybackStatus) -> &'static str {
+    match status {
+        PlaybackStatus::Playing => "playing",
+        PlaybackStatus::Paused => "paused",
+        PlaybackStatus::Stopped => "stopped",
+    }
+}
+
+/// `seek {position_ms}`: contracts/control-protocol.md gives no `track_id`
+/// (unlike mpris `SetPosition`, which races an explicit one against a
+/// track change), so this seeks *the current track* -- reading it fresh
+/// from [`Player::snapshot`] and calling [`Player::seek_absolute`] with its
+/// own id closes that race the same way mpris's caller does. Nothing
+/// currently playing is not an error: there is nothing to seek, so this
+/// falls straight through to the (unchanged) state.
+async fn seek_response(id: u64, position_ms: i64, state: &Arc<AppState>) -> Response {
+    let snapshot = state.player.snapshot().await;
+    if let Some(track) = snapshot.track
+        && let Err(error) = state.player.seek_absolute(track.id, position_ms).await
+    {
+        return player_error_response(id, "seek", error);
+    }
+    state_response(id, state).await
+}
+
+/// Maps a [`PlayerError`] to contracts/control-protocol.md's closed
+/// `error.code` set. `player.rs`'s error variants were never designed 1:1
+/// against that set (it predates T025), so this is the same "least-wrong
+/// existing code, honest message" policy [`not_implemented_response`] and
+/// `sync_run_response` already use for the same reason: `TrackNotFound`
+/// covers both "no such track" and "no file for a track that does exist"
+/// (`player.rs`'s `start_track` conflates them, see its own doc), and every
+/// catalogue/journal/settings/storage failure is an internal problem the
+/// closed set has no dedicated code for either.
+fn player_error_response(id: u64, context: &str, error: PlayerError) -> Response {
+    let code = match &error {
+        PlayerError::TrackNotFound(_) | PlayerError::NothingToPlay => ErrorCode::NotFound,
+        PlayerError::Mpv(_) => ErrorCode::MpvDead,
+        PlayerError::Tracks(_)
+        | PlayerError::Journal(_)
+        | PlayerError::Settings(_)
+        | PlayerError::Storage(_)
+        | PlayerError::CorruptStatus(_) => ErrorCode::DaemonBusy,
+    };
+    if matches!(code, ErrorCode::DaemonBusy) {
+        tracing::error!(%error, context, "player command failed on an internal error");
+    } else {
+        tracing::warn!(%error, context, "player command rejected");
+    }
+    Response::err(
+        id,
+        ErrorPayload {
+            code,
+            message: format!("{context}: {error}"),
+            need: None,
+            free: None,
+        },
+    )
+}
+
+/// Failure performing a `queue.*` command. `aurlune-core` has no queue
+/// module yet (`catalogue::queue` is still an empty stub -- this file
+/// talks to the `queue` table directly with its own SQL, the same way
+/// `status_response` already does for `sync_runs`/`player_state`), so this
+/// stays local rather than reusing a shared error type.
+#[derive(Debug, Error)]
+enum QueueError {
+    #[error("catalogue storage error: {0}")]
+    Storage(#[from] sqlx::Error),
+    #[error("catalogue error: {0}")]
+    Tracks(#[from] TracksError),
+    #[error("track {0} not found in the catalogue")]
+    TrackNotFound(i64),
+    #[error(
+        "track {0} has no downloaded file (data-model.md invariant: a track with file_path \
+         NULL never enters the queue)"
+    )]
+    NoFile(i64),
+    #[error("no queue entry at position {0}")]
+    PositionNotFound(i64),
+}
+
+fn queue_error_response(id: u64, error: QueueError) -> Response {
+    let code = match &error {
+        QueueError::TrackNotFound(_) | QueueError::PositionNotFound(_) => ErrorCode::NotFound,
+        QueueError::NoFile(_) => ErrorCode::NoFile,
+        QueueError::Storage(_) | QueueError::Tracks(_) => ErrorCode::DaemonBusy,
+    };
+    if matches!(code, ErrorCode::DaemonBusy) {
+        tracing::error!(%error, "queue command failed on an internal error");
+    }
+    Response::err(
+        id,
+        ErrorPayload {
+            code,
+            message: error.to_string(),
+            need: None,
+            free: None,
+        },
+    )
+}
+
+/// `queue.list`'s `{items: [{position, track}]}`.
+async fn queue_list_response(id: u64, pool: &SqlitePool) -> Response {
+    match queue_items(pool).await {
+        Ok(items) => Response::ok(id, json!({ "items": items })),
+        Err(error) => queue_error_response(id, error),
+    }
+}
+
+/// One `{position, track}` per `queue` row, joined against `tracks` one row
+/// at a time -- the same one-row-at-a-time approach `player.rs`'s
+/// `select_next` uses against the same table, and for the same reason: the
+/// queue is expected to stay short (a shuffle player, not a saved
+/// playlist), so there is no need for a single join query here. A queued
+/// `track_id` no longer in the catalogue is skipped rather than failing
+/// the whole listing -- `queue.track_id REFERENCES tracks(id)` is a
+/// declared, not enforced, foreign key unless the connection turns
+/// `PRAGMA foreign_keys` on.
+async fn queue_items(pool: &SqlitePool) -> Result<Vec<Value>, QueueError> {
+    let rows = sqlx::query("SELECT position, track_id FROM queue ORDER BY position")
+        .fetch_all(pool)
+        .await?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let position: i64 = row.try_get("position")?;
+        let track_id: i64 = row.try_get("track_id")?;
+        if let Some(track) = tracks::by_id(pool, track_id).await? {
+            items.push(json!({ "position": position, "track": track_row_to_track(&track) }));
+        }
+    }
+    Ok(items)
+}
+
+/// `queue.add {track_ids}`: validates every id up front (must exist, must
+/// have a file -- data-model.md's "a track with `file_path` NULL never
+/// enters the queue" invariant, enforced here since nothing else does) so
+/// a bad id anywhere in the batch leaves the queue untouched, then appends
+/// all of them in one transaction at dense, increasing positions.
+async fn queue_add(pool: &SqlitePool, track_ids: &[i64], added_by: &str) -> Result<(), QueueError> {
+    for &track_id in track_ids {
+        let track = tracks::by_id(pool, track_id)
+            .await?
+            .ok_or(QueueError::TrackNotFound(track_id))?;
+        if track.file_path.is_none() {
+            return Err(QueueError::NoFile(track_id));
+        }
+    }
+
+    let mut next_position: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(position), -1) + 1 FROM queue")
+            .fetch_one(pool)
+            .await?;
+    let now = Utc::now().to_rfc3339();
+
+    let mut tx = pool.begin().await?;
+    for &track_id in track_ids {
+        sqlx::query(
+            "INSERT INTO queue (position, track_id, added_by, added_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(next_position)
+        .bind(track_id)
+        .bind(added_by)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        next_position += 1;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `queue.remove {position}`: deletes that one row and closes the gap so
+/// `position` stays dense (data-model.md), the same shape `player.rs`'s
+/// private `pop_queue_head` uses for the head specifically -- this handles
+/// any position, not just the head.
+async fn queue_remove(pool: &SqlitePool, position: i64) -> Result<(), QueueError> {
+    let mut tx = pool.begin().await?;
+    let result = sqlx::query("DELETE FROM queue WHERE position = ?")
+        .bind(position)
+        .execute(&mut *tx)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(QueueError::PositionNotFound(position));
+    }
+    sqlx::query("UPDATE queue SET position = position - 1 WHERE position > ?")
+        .bind(position)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn queue_clear(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM queue").execute(pool).await?;
+    Ok(())
+}
+
+/// Maps a catalogue row to the control-protocol `track` DTO. Duplicated
+/// from `player.rs`'s private `track_row_to_protocol` (same field-by-field
+/// shape) rather than making that one `pub(crate)`: this task's file list
+/// is `control.rs` only, and the two call sites want the conversion at
+/// different points (a `TrackRow` this file already has to hand, versus
+/// one `player.rs` builds mid-transition) -- worth the integrator's
+/// attention as a candidate to consolidate, not worth widening `player.rs`'s
+/// visibility from this task's file list to save one small function.
+fn track_row_to_track(row: &TrackRow) -> Track {
+    Track {
+        id: row.id,
+        album_id: row.album_id,
+        title: row.title.clone(),
+        artists: row.artists.clone(),
+        album: row.album.clone(),
+        genre: row.genre.clone(),
+        year: row.year,
+        duration_ms: row.duration_ms.unwrap_or(0),
+        explicit: row.explicit,
+        has_lyrics: row.has_lyrics,
+        lang: row.effective_lang(),
+        liked: row.liked,
+        source: row.source,
+        file_present: row.file_path.is_some(),
+        cover_path: None,
+    }
+}
+
+/// Raises `track`/`state`/`queue` on [`AppState::event_bus`] for a command
+/// [`dispatch`] just answered successfully. Deliberately driven off the
+/// *command that was dispatched*, not off a generic "did anything change"
+/// diff: every command this build routes through `player`/the `queue`
+/// table funnels through this one call site, so this is a complete list of
+/// this build's own causes of change --with one known gap this task's file
+/// list cannot close: a track change driven by mpv `eof` (auto-advance,
+/// `player.rs`'s own background task) or by an mpris/media-key call
+/// (`player.rs`'s `PlayerControl` impl, reached from `mpris.rs`, never from
+/// here) updates `player_state` and pushes a desktop notification, but
+/// raises no control-socket event, because neither path calls through this
+/// function. Closing that gap needs `Player` itself to own a broadcast
+/// channel (a `player.rs` change), which is out of scope for a task
+/// restricted to `control.rs` -- named here for whichever task does that
+/// next.
+async fn publish_events_for(command: &Command, response: &Response, state: &Arc<AppState>) {
+    let is_playback_command = matches!(
+        command,
+        Command::Play(_)
+            | Command::Pause
+            | Command::Toggle
+            | Command::Stop
+            | Command::Next
+            | Command::Prev
+            | Command::Seek(_)
+            | Command::Volume(_)
+    );
+    let changes_track = matches!(
+        command,
+        Command::Play(_) | Command::Toggle | Command::Stop | Command::Next | Command::Prev
+    );
+    let changes_queue = matches!(
+        command,
+        Command::Play(_)
+            | Command::Next
+            | Command::Prev
+            | Command::QueueAdd(_)
+            | Command::QueueRemove(_)
+            | Command::QueueClear
+    );
+
+    if is_playback_command && let Some(data) = &response.data {
+        // `send` only fails when every receiver has been dropped, which
+        // just means no subscriber currently cares -- not an error (same
+        // reasoning as `sync_progress`'s own broadcast sends elsewhere in
+        // this file).
+        let _ = state.event_bus.send(Event {
+            event: EventKind::State,
+            data: data.clone(),
+        });
+        if changes_track {
+            let track = data.get("track").cloned().unwrap_or(Value::Null);
+            let _ = state.event_bus.send(Event {
+                event: EventKind::Track,
+                data: track,
+            });
+        }
+    }
+
+    if changes_queue && let Ok(items) = queue_items(&state.pool).await {
+        let _ = state.event_bus.send(Event {
+            event: EventKind::Queue,
+            data: json!({ "items": items }),
+        });
+    }
+}
+
 /// Hands a subscribed connection over to pushing events until the client
-/// disconnects. Only `sync` has a live source in this build (mpv/player
-/// land in T023-T025); a subscription that did not ask for `sync` (or
-/// asked only for `track`/`state`/`queue`) just watches for disconnect so
-/// its task does not leak.
+/// disconnects (or, in this build, until every channel it asked for has
+/// closed -- see [`recv_broadcast`]'s doc). `sync` and everything else
+/// (`track`/`state`/`queue`) live on two different broadcast channels
+/// ([`AppState::sync_runner`] vs [`AppState::event_bus`]), so this drives
+/// both concurrently and forwards whichever fires, filtering the second by
+/// `general_kinds` (a subscriber that asked only for `track` must not see
+/// a `queue` push meant for someone else).
 async fn stream_events(
     writer: &mut OwnedWriteHalf,
     reader: &mut BufReader<OwnedReadHalf>,
-    sync_receiver: Option<broadcast::Receiver<SyncProgress>>,
+    mut sync_receiver: Option<broadcast::Receiver<SyncProgress>>,
+    general: Option<(Vec<EventKind>, broadcast::Receiver<Event>)>,
 ) {
-    let Some(mut receiver) = sync_receiver else {
-        // No live source for this build's other event kinds (track/state/
-        // queue -- mpv/player land in T023-T025); just wait for the client
-        // to hang up so this task does not linger forever.
+    let (general_kinds, mut general_receiver) = match general {
+        Some((kinds, receiver)) => (kinds, Some(receiver)),
+        None => (Vec::new(), None),
+    };
+
+    if sync_receiver.is_none() && general_receiver.is_none() {
+        // No event kind this subscriber asked for has a live source (or it
+        // asked for none at all); just wait for the client to hang up so
+        // this task does not linger forever.
         let mut discard = String::new();
         let _ = reader.read_line(&mut discard).await;
         return;
-    };
+    }
 
     // A subscribed client's own contract (`aurlune_core::client::Client::
     // subscribe`) is to never send another request and to drop its write
@@ -468,18 +937,58 @@ async fn stream_events(
     // subscriber, not just a real disconnect. A failed write is the only
     // reliable disconnect signal for a connection that only ever pushes.
     loop {
-        match receiver.recv().await {
-            Ok(progress) => {
-                let event = Event {
-                    event: EventKind::Sync,
-                    data: sync_progress_to_json(&progress),
-                };
-                if !write_event(writer, &event).await {
-                    return;
+        tokio::select! {
+            progress = recv_broadcast(&mut sync_receiver), if sync_receiver.is_some() => {
+                match progress {
+                    Some(progress) => {
+                        let event = Event {
+                            event: EventKind::Sync,
+                            data: sync_progress_to_json(&progress),
+                        };
+                        if !write_event(writer, &event).await {
+                            return;
+                        }
+                    }
+                    None => {
+                        sync_receiver = None;
+                        if general_receiver.is_none() {
+                            return;
+                        }
+                    }
                 }
             }
+            event = recv_broadcast(&mut general_receiver), if general_receiver.is_some() => {
+                match event {
+                    Some(event) => {
+                        if general_kinds.contains(&event.event) && !write_event(writer, &event).await {
+                            return;
+                        }
+                    }
+                    None => {
+                        general_receiver = None;
+                        if sync_receiver.is_none() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Drains one broadcast receiver, transparently retrying past a lagged
+/// subscriber (a slow reader missed some events -- not an error worth
+/// surfacing) and reporting a closed sender as `None` so the caller can
+/// retire that branch. Generic over this file's two broadcast payloads
+/// (`SyncProgress`, `Event`) so [`stream_events`]'s two `select!` branches
+/// share one implementation instead of two near-identical copies.
+async fn recv_broadcast<T: Clone>(receiver: &mut Option<broadcast::Receiver<T>>) -> Option<T> {
+    let receiver = receiver.as_mut()?;
+    loop {
+        match receiver.recv().await {
+            Ok(value) => return Some(value),
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => return,
+            Err(broadcast::error::RecvError::Closed) => return None,
         }
     }
 }

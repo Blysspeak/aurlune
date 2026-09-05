@@ -10,6 +10,9 @@ use aurlune_core::config;
 use aurlune_core::sync::runner::SyncRunner;
 use aurlune_core::yandex::client::YandexClient;
 use aurluned::DaemonConfig;
+use aurluned::mpv::Mpv;
+use aurluned::notify::DesktopNotifier;
+use aurluned::player::Player;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -19,6 +22,7 @@ async fn main() -> anyhow::Result<()> {
     let lock_path = config::daemon_lock_path()?;
     let db_path = config::database_path()?;
     let covers_dir = config::covers_dir()?;
+    let mpv_socket_path = config::mpv_socket_path()?;
     let token = config::read_token()?;
 
     let pool = db::open(&db_path).await?;
@@ -33,11 +37,23 @@ async fn main() -> anyhow::Result<()> {
         covers_dir,
     )?);
 
+    // T025: the real player -- a supervised `mpv` session (research.md R2)
+    // and the desktop notifier (T027), gated on `settings.notifications`
+    // (data-model.md). `spawn_event_loop` starts the eof-driven
+    // auto-advance task (T024); `serve` below drives the rest through
+    // `control.rs`'s dispatch.
+    let mpv = Mpv::spawn(mpv_socket_path);
+    let notifications_enabled = settings::get_notifications(&pool).await?;
+    let notifier = Box::new(DesktopNotifier::new(notifications_enabled));
+    let player = Player::start(pool.clone(), mpv, notifier).await?;
+    player.spawn_event_loop();
+
     aurluned::serve(DaemonConfig {
         socket_path,
         lock_path,
         pool,
         sync_runner,
+        player,
     })
     .await?;
 

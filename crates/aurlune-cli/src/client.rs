@@ -38,6 +38,12 @@ pub fn resolve_socket(socket_override: Option<PathBuf>) -> Result<PathBuf, ExitC
 
 /// Connects to `aurluned` at `socket_path` under the default autostart
 /// contract (spawn + retry 200 ms up to 3 s, contracts/control-protocol.md).
+/// `lune` itself does not resolve the daemon binary -- [`ConnectOptions::default`]
+/// leaves `autostart: true` and `aurlune_core::client::connect` does the
+/// spawning, picking the binary from `AURLUNE_DAEMON_BIN` if set (else the
+/// bare `aurluned` on `PATH`); this is also the hook `tests/cli_daemon_autostart.rs`
+/// and `tests/cli_sync.rs` use to swap in a stub or a deliberately-missing
+/// path without touching the real daemon.
 /// On [`ClientError::DaemonUnavailable`] prints one line to stderr and
 /// returns exit code `7`; any other connect failure (a raw I/O error) is
 /// reported too, under the generic exit code, since it is not one of this
