@@ -1,0 +1,11 @@
+mod daemon;
+mod filter;
+mod history;
+mod lang;
+mod like;
+mod mcp;
+mod play;
+mod queue;
+mod search;
+mod status;
+mod sync;

@@ -1,0 +1,169 @@
+{
+  "result": {
+    "type": "track",
+    "text": "noize mc",
+    "tracks": {
+      "total": 970,
+      "perPage": 5,
+      "results": [
+        {
+          "id": 40053650,
+          "realId": "40053650",
+          "title": "Выдыхай",
+          "contentWarning": "explicit",
+          "major": {
+            "id": 0,
+            "name": "-"
+          },
+          "available": true,
+          "availableForPremiumUsers": true,
+          "availableFullWithoutPermission": false,
+          "availableForOptions": [
+            "bookmate"
+          ],
+          "disclaimers": [
+            "foreignAgent:6475b9c41ee7dd46847bed88",
+            "foreignAgent",
+            "explicit",
+            "exclamationIcon:671a23afcec5646906723a52",
+            "descriptionText:67370e3fa2594774ebf92682",
+            "descriptionText:67370c8e13b92b0a60256675"
+          ],
+          "storageDir": "",
+          "durationMs": 192610,
+          "fileSize": 0,
+          "r128": {
+            "i": -7.69,
+            "tp": 0.63
+          },
+          "fade": {
+            "inStart": 0.1,
+            "inStop": 5.1,
+            "outStart": 188.2,
+            "outStop": 189.2
+          },
+          "previewDurationMs": 30000,
+          "artists": [
+            {
+              "id": 160970,
+              "name": "Noize MC",
+              "various": false,
+              "composer": false,
+              "available": true,
+              "cover": {
+                "type": "from-artist-photos",
+                "uri": "avatars.yandex.net/get-music-content/14854709/d2f16cf5.p.160970/%%",
+                "prefix": "d2f16cf5.p.160970/"
+              },
+              "genres": [],
+              "disclaimers": [
+                "foreignAgent:6475b9c41ee7dd46847bed88",
+                "foreignAgent"
+              ]
+            }
+          ],
+          "albums": [
+            {
+              "id": 25433372,
+              "title": "The Greatest Hits, Vol. 1",
+              "metaType": "music",
+              "contentWarning": "explicit",
+              "year": 2008,
+              "releaseDate": "2008-06-17T00:00:00+04:00",
+              "coverUri": "avatars.yandex.net/get-music-content/8871869/b35dc4aa.a.25433372-1/%%",
+              "ogImage": "avatars.yandex.net/get-music-content/8871869/b35dc4aa.a.25433372-1/%%",
+              "genre": "rusrap",
+              "trackCount": 20,
+              "likesCount": 22669,
+              "recent": false,
+              "veryImportant": false,
+              "artists": [
+                {
+                  "id": 160970,
+                  "name": "Noize MC",
+                  "various": false,
+                  "composer": false,
+                  "available": true,
+                  "cover": {
+                    "type": "from-artist-photos",
+                    "uri": "avatars.yandex.net/get-music-content/14854709/d2f16cf5.p.160970/%%",
+                    "prefix": "d2f16cf5.p.160970/"
+                  },
+                  "genres": [],
+                  "disclaimers": [
+                    "foreignAgent:6475b9c41ee7dd46847bed88",
+                    "foreignAgent"
+                  ]
+                }
+              ],
+              "available": true,
+              "availableForPremiumUsers": true,
+              "availableForOptions": [
+                "bookmate"
+              ],
+              "availableForMobile": true,
+              "availablePartially": false,
+              "bests": [
+                40053650,
+                40053649,
+                40053614
+              ],
+              "disclaimers": [
+                "explicit",
+                "exclamationIcon:671a23afcec5646906723a52",
+                "foreignAgent:6475b9c41ee7dd46847bed88",
+                "foreignAgent",
+                "descriptionText:67370e3fa2594774ebf92682",
+                "descriptionText:67370c8e13b92b0a60256675"
+              ],
+              "listeningFinished": false,
+              "labels": [
+                "Noize MC"
+              ],
+              "storageDir": "b35dc4aa.a.25433372-1",
+              "trackPosition": {
+                "volume": 1,
+                "index": 18
+              },
+              "regions": [
+                "RUSSIA",
+                "RUSSIA_PREMIUM"
+              ],
+              "availableRegions": []
+            }
+          ],
+          "coverUri": "avatars.yandex.net/get-music-content/8871869/b35dc4aa.a.25433372-1/%%",
+          "derivedColors": {
+            "average": "#999999",
+            "waveText": "#e0e0e0",
+            "miniPlayer": "#b7b7b7",
+            "accent": "#999999"
+          },
+          "ogImage": "avatars.yandex.net/get-music-content/8871869/b35dc4aa.a.25433372-1/%%",
+          "lyricsAvailable": false,
+          "type": "music",
+          "rememberPosition": false,
+          "backgroundVideoUri": "https://runtime.strm.yandex.ru/videos/vplv7si35iezszywsjiu/outputs/24acde2076a665624c798d20fcfc7d.mp4",
+          "trackSharingFlag": "COVER_ONLY",
+          "playerId": "vplv7si35iezszywsjiu",
+          "lyricsInfo": {
+            "hasAvailableSyncLyrics": false,
+            "hasAvailableTextLyrics": true
+          },
+          "trackSource": "OWN",
+          "specialAudioResources": [
+            "karaoke",
+            "smart_preview"
+          ],
+          "backgroundVideoId": "vplv7si35iezszywsjiu",
+          "availableAsRbt": true,
+          "explicit": true,
+          "regions": [
+            "RUSSIA",
+            "RUSSIA_PREMIUM"
+          ]
+        }
+      ]
+    }
+  }
+}

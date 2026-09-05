@@ -1,0 +1,3 @@
+# Minimal, valid clippy config.
+# "-D warnings" (deny-on-warn) is enforced by the CI invocation
+# (.github/workflows/ci.yml), not by settings in this file.

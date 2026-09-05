@@ -16,3 +16,28 @@ repository = "https://github.com/Blysspeak/aurlune"
 
 [workspace.dependencies]
 aurlune-core = { path = "crates/aurlune-core" }
+
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "migrate", "chrono"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+md-5 = "0.10"
+quick-xml = { version = "0.37", features = ["serialize"] }
+clap = { version = "4.6", features = ["derive"] }
+ratatui = "0.30"
+crossterm = "0.29"
+mpris-server = { version = "0.10", features = ["tokio"] }
+notify-rust = "4.18"
+rmcp = { version = "3.2", features = ["server", "macros", "transport-io"] }
+dirs = "6"
+futures = "0.3"
+
+# dev-only
+tempfile = "3"
+wiremock = "0.6"

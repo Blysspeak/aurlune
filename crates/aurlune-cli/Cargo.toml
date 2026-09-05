@@ -7,3 +7,13 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+aurlune-core = { workspace = true, features = ["client"] }
+clap = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

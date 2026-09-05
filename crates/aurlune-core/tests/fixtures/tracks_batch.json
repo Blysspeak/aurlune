@@ -1,0 +1,417 @@
+{
+  "result": [
+    {
+      "id": "108088677",
+      "realId": "108088677",
+      "title": "Adeleine",
+      "major": {
+        "id": 0,
+        "name": "-"
+      },
+      "available": true,
+      "availableForPremiumUsers": true,
+      "availableFullWithoutPermission": false,
+      "availableForOptions": [
+        "bookmate"
+      ],
+      "disclaimers": [],
+      "storageDir": "",
+      "durationMs": 269000,
+      "fileSize": 0,
+      "r128": {
+        "i": -8.85,
+        "tp": 0.13
+      },
+      "fade": {
+        "inStart": 0.2,
+        "inStop": 5.2,
+        "outStart": 264.9,
+        "outStop": 267.3
+      },
+      "previewDurationMs": 30000,
+      "artists": [
+        {
+          "id": 676760,
+          "name": "Champs",
+          "various": false,
+          "composer": false,
+          "available": true,
+          "cover": {
+            "type": "from-artist-photos",
+            "uri": "avatars.yandex.net/get-music-content/5282321/2e7978ef.p.676760/%%",
+            "prefix": "2e7978ef.p.676760/"
+          },
+          "genres": [],
+          "disclaimers": [],
+          "cutoutCover": {
+            "uri": "avatars.yandex.net/get-music-content/19035207/38703a82.c.109331/%%"
+          }
+        }
+      ],
+      "albums": [
+        {
+          "id": 25628771,
+          "title": "Ride The Morning Glass",
+          "metaType": "music",
+          "contentWarning": "explicit",
+          "year": 2023,
+          "releaseDate": "2023-04-26T00:00:00+03:00",
+          "coverUri": "avatars.yandex.net/get-music-content/16485602/2261f450.a.25628771-4/%%",
+          "ogImage": "avatars.yandex.net/get-music-content/16485602/2261f450.a.25628771-4/%%",
+          "genre": "alternative",
+          "trackCount": 13,
+          "likesCount": 140,
+          "recent": false,
+          "veryImportant": false,
+          "artists": [
+            {
+              "id": 676760,
+              "name": "Champs",
+              "various": false,
+              "composer": false,
+              "available": true,
+              "cover": {
+                "type": "from-artist-photos",
+                "uri": "avatars.yandex.net/get-music-content/5282321/2e7978ef.p.676760/%%",
+                "prefix": "2e7978ef.p.676760/"
+              },
+              "genres": [],
+              "disclaimers": [],
+              "cutoutCover": {
+                "uri": "avatars.yandex.net/get-music-content/19035207/38703a82.c.109331/%%"
+              }
+            }
+          ],
+          "labels": [],
+          "available": true,
+          "availableForPremiumUsers": true,
+          "availableForOptions": [
+            "bookmate"
+          ],
+          "availableForMobile": true,
+          "availablePartially": false,
+          "bests": [
+            108088677,
+            112568032,
+            110714031
+          ],
+          "disclaimers": [
+            "explicit",
+            "exclamationIcon:671a23afcec5646906723a52",
+            "descriptionText:67370c8e13b92b0a60256675"
+          ],
+          "listeningFinished": false,
+          "trackPosition": {
+            "volume": 1,
+            "index": 6
+          }
+        }
+      ],
+      "coverUri": "avatars.yandex.net/get-music-content/16485602/2261f450.a.25628771-4/%%",
+      "derivedColors": {
+        "average": "#8888a9",
+        "waveText": "#c1c1ff",
+        "miniPlayer": "#acacc3",
+        "accent": "#8888a9"
+      },
+      "ogImage": "avatars.yandex.net/get-music-content/16485602/2261f450.a.25628771-4/%%",
+      "lyricsAvailable": false,
+      "type": "music",
+      "rememberPosition": false,
+      "trackSharingFlag": "COVER_ONLY",
+      "lyricsInfo": {
+        "hasAvailableSyncLyrics": true,
+        "hasAvailableTextLyrics": true
+      },
+      "trackSource": "OWN",
+      "specialAudioResources": [
+        "smart_preview"
+      ]
+    },
+    {
+      "id": "153992687",
+      "realId": "153992687",
+      "title": "MI LOVE",
+      "major": {
+        "id": 0,
+        "name": "-"
+      },
+      "available": true,
+      "availableForPremiumUsers": true,
+      "availableFullWithoutPermission": false,
+      "availableForOptions": [
+        "bookmate"
+      ],
+      "disclaimers": [],
+      "storageDir": "",
+      "durationMs": 181000,
+      "fileSize": 0,
+      "r128": {
+        "i": -9.82,
+        "tp": -0.19
+      },
+      "fade": {
+        "inStart": 0.0,
+        "inStop": 5.0,
+        "outStart": 176.0,
+        "outStop": 181.0
+      },
+      "previewDurationMs": 30000,
+      "artists": [
+        {
+          "id": 3820898,
+          "name": "Эндшпиль",
+          "various": false,
+          "composer": false,
+          "available": true,
+          "cover": {
+            "type": "from-artist-photos",
+            "uri": "avatars.yandex.net/get-music-content/17699177/68a47a8c.p.3820898/%%",
+            "prefix": "68a47a8c.p.3820898/"
+          },
+          "genres": [],
+          "disclaimers": [],
+          "cutoutCover": {
+            "uri": "avatars.yandex.net/get-music-content/20031403/1e449314.c.108449/%%"
+          }
+        },
+        {
+          "id": 5734930,
+          "name": "TumaniYO",
+          "various": false,
+          "composer": false,
+          "available": true,
+          "cover": {
+            "type": "from-artist-photos",
+            "uri": "avatars.yandex.net/get-music-content/17659240/6fb40331.p.5734930/%%",
+            "prefix": "6fb40331.p.5734930/"
+          },
+          "genres": [],
+          "disclaimers": []
+        }
+      ],
+      "albums": [
+        {
+          "id": 43211395,
+          "title": "CHAMPION SOUND",
+          "metaType": "music",
+          "contentWarning": "explicit",
+          "year": 2026,
+          "releaseDate": "2026-08-14T00:00:00+03:00",
+          "coverUri": "avatars.yandex.net/get-music-content/20322863/35ad8d06.a.43211395-1/%%",
+          "ogImage": "avatars.yandex.net/get-music-content/20322863/35ad8d06.a.43211395-1/%%",
+          "genre": "rusrap",
+          "trackCount": 10,
+          "likesCount": 22933,
+          "recent": true,
+          "veryImportant": true,
+          "artists": [
+            {
+              "id": 3820898,
+              "name": "Эндшпиль",
+              "various": false,
+              "composer": false,
+              "available": true,
+              "cover": {
+                "type": "from-artist-photos",
+                "uri": "avatars.yandex.net/get-music-content/17699177/68a47a8c.p.3820898/%%",
+                "prefix": "68a47a8c.p.3820898/"
+              },
+              "genres": [],
+              "disclaimers": [],
+              "cutoutCover": {
+                "uri": "avatars.yandex.net/get-music-content/20031403/1e449314.c.108449/%%"
+              }
+            },
+            {
+              "id": 5734930,
+              "name": "TumaniYO",
+              "various": false,
+              "composer": false,
+              "available": true,
+              "cover": {
+                "type": "from-artist-photos",
+                "uri": "avatars.yandex.net/get-music-content/17659240/6fb40331.p.5734930/%%",
+                "prefix": "6fb40331.p.5734930/"
+              },
+              "genres": [],
+              "disclaimers": []
+            }
+          ],
+          "labels": [
+            {
+              "id": 1001411,
+              "name": "Hajime"
+            }
+          ],
+          "available": true,
+          "availableForPremiumUsers": true,
+          "availableForOptions": [
+            "bookmate"
+          ],
+          "availableForMobile": true,
+          "availablePartially": false,
+          "bests": [
+            153992684,
+            153851469
+          ],
+          "disclaimers": [
+            "explicit",
+            "exclamationIcon:671a23afcec5646906723a52",
+            "descriptionText:67370c8e13b92b0a60256675"
+          ],
+          "listeningFinished": false,
+          "trackPosition": {
+            "volume": 1,
+            "index": 8
+          }
+        }
+      ],
+      "coverUri": "avatars.yandex.net/get-music-content/20322863/35ad8d06.a.43211395-1/%%",
+      "derivedColors": {
+        "average": "#21221e",
+        "waveText": "#e0e0e0",
+        "miniPlayer": "#b8bab4",
+        "accent": "#9a9d94"
+      },
+      "ogImage": "avatars.yandex.net/get-music-content/20322863/35ad8d06.a.43211395-1/%%",
+      "lyricsAvailable": false,
+      "type": "music",
+      "rememberPosition": false,
+      "trackSharingFlag": "COVER_ONLY",
+      "lyricsInfo": {
+        "hasAvailableSyncLyrics": true,
+        "hasAvailableTextLyrics": true
+      },
+      "trackSource": "OWN",
+      "specialAudioResources": [
+        "smart_preview"
+      ]
+    },
+    {
+      "id": "147905229",
+      "realId": "147905229",
+      "title": "драма",
+      "major": {
+        "id": 0,
+        "name": "-"
+      },
+      "available": true,
+      "availableForPremiumUsers": true,
+      "availableFullWithoutPermission": false,
+      "availableForOptions": [
+        "bookmate"
+      ],
+      "disclaimers": [],
+      "storageDir": "",
+      "durationMs": 126150,
+      "fileSize": 0,
+      "r128": {
+        "i": -9.53,
+        "tp": 0.86
+      },
+      "fade": {
+        "inStart": 0.0,
+        "inStop": 3.1,
+        "outStart": 121.2,
+        "outStop": 124.1
+      },
+      "previewDurationMs": 30000,
+      "artists": [
+        {
+          "id": 677360,
+          "name": "UNIK",
+          "various": false,
+          "composer": false,
+          "available": true,
+          "cover": {
+            "type": "from-artist-photos",
+            "uri": "avatars.yandex.net/get-music-content/18132539/87a8db1e.p.677360/%%",
+            "prefix": "87a8db1e.p.677360/"
+          },
+          "genres": [],
+          "disclaimers": [],
+          "cutoutCover": {
+            "uri": "avatars.yandex.net/get-music-content/19752797/c3aad042.c.1051853/%%"
+          }
+        }
+      ],
+      "albums": [
+        {
+          "id": 40526405,
+          "title": "драма",
+          "type": "single",
+          "metaType": "music",
+          "year": 2026,
+          "releaseDate": "2026-02-08T00:00:00+03:00",
+          "coverUri": "avatars.yandex.net/get-music-content/17659240/b5d4de69.a.40526405-2/%%",
+          "ogImage": "avatars.yandex.net/get-music-content/17659240/b5d4de69.a.40526405-2/%%",
+          "genre": "rap",
+          "trackCount": 1,
+          "likesCount": 186,
+          "recent": false,
+          "veryImportant": false,
+          "artists": [
+            {
+              "id": 677360,
+              "name": "UNIK",
+              "various": false,
+              "composer": false,
+              "available": true,
+              "cover": {
+                "type": "from-artist-photos",
+                "uri": "avatars.yandex.net/get-music-content/18132539/87a8db1e.p.677360/%%",
+                "prefix": "87a8db1e.p.677360/"
+              },
+              "genres": [],
+              "disclaimers": [],
+              "cutoutCover": {
+                "uri": "avatars.yandex.net/get-music-content/19752797/c3aad042.c.1051853/%%"
+              }
+            }
+          ],
+          "labels": [
+            {
+              "id": 2195246,
+              "name": "Turan Media"
+            }
+          ],
+          "available": true,
+          "availableForPremiumUsers": true,
+          "availableForOptions": [
+            "bookmate"
+          ],
+          "availableForMobile": true,
+          "availablePartially": false,
+          "bests": [],
+          "disclaimers": [],
+          "listeningFinished": false,
+          "trackPosition": {
+            "volume": 1,
+            "index": 1
+          }
+        }
+      ],
+      "coverUri": "avatars.yandex.net/get-music-content/17659240/b5d4de69.a.40526405-2/%%",
+      "derivedColors": {
+        "average": "#22221a",
+        "waveText": "#ffffc1",
+        "miniPlayer": "#c1c1ad",
+        "accent": "#a7a78a"
+      },
+      "ogImage": "avatars.yandex.net/get-music-content/17659240/b5d4de69.a.40526405-2/%%",
+      "lyricsAvailable": false,
+      "type": "music",
+      "rememberPosition": false,
+      "trackSharingFlag": "COVER_ONLY",
+      "lyricsInfo": {
+        "hasAvailableSyncLyrics": false,
+        "hasAvailableTextLyrics": false
+      },
+      "trackSource": "OWN",
+      "specialAudioResources": [
+        "smart_preview"
+      ]
+    }
+  ]
+}

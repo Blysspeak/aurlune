@@ -2,3 +2,10 @@
 *.swp
 .env
 .claude/settings.local.json
+*.log
+.idea/
+.vscode/
+*.rs.bk
+*.prof*
+.env*
+.ulika/
