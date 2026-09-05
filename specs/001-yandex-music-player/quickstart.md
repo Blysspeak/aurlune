@@ -29,3 +29,7 @@ cargo test -p aurlune-core --features live -- --ignored   # one real Yandex smok
 ```
 
 Privacy check (SC-007): after a day, open Yandex Music history in the app — no entries from this machine.
+
+## Measured
+
+- 2026-09-06: `cargo test -p aurlune-core --features live --test live_smoke -- --ignored` passed against the real Yandex Music API using the owner's token at `~/.config/ym/token`. Chain proven live: account uid (redacted) → first 5 likes from `/users/{uid}/likes/tracks` → one `/tracks/{id}:{albumId}/download-info` fetch (2 entries, both mp3 — 192 and 320 kbps, no aac offered for this particular track) → the quality ladder's exact-mp3-192 fallback tier picked the 192 kbps entry → its `downloadInfoUrl` XML parsed into a `DownloadTicket` → the derived direct `get-mp3` URL answered a HEAD request with `200 OK` (`Content-Type: audio/mpeg`).

@@ -16,6 +16,25 @@ anyhow = { workspace = true }
 mpris-server = { workspace = true }
 notify-rust = { workspace = true }
 chrono = { workspace = true }
+# `control.rs` names `sqlx::SqlitePool`/`sqlx::Row` directly (DaemonConfig's
+# pool field, sync_runs/player_state reads for status/sync.status) — needed
+# as a direct dependency even though aurlune-core already depends on it,
+# since Rust only resolves `use sqlx::...` through a crate this manifest
+# names itself.
+sqlx = { workspace = true }
+# Single-instance daemon.lock (T020, research.md R6): `rustix::fs::flock`.
+rustix = { workspace = true }
+# `control.rs`'s `write_line` is generic over `T: serde::Serialize` (shared
+# by Response/Event); naming that bound needs the trait's home crate.
+serde = { workspace = true }
+# `DaemonError` (T020's startup-failure enum in control.rs).
+thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# T020 proof (tests/control_flow.rs) drives the in-process daemon through
+# the shared control-socket client, which lives behind aurlune-core's
+# `client` feature.
+aurlune-core = { workspace = true, features = ["client"] }
+wiremock = { workspace = true }
+futures = { workspace = true }

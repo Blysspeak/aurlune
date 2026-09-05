@@ -7,5 +7,5 @@ mod mcp;
 mod play;
 mod queue;
 mod search;
-mod status;
-mod sync;
+pub mod status;
+pub mod sync;
