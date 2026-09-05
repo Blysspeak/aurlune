@@ -1,0 +1,18 @@
+[workspace]
+members = [
+  "crates/aurlune-core",
+  "crates/aurlune-daemon",
+  "crates/aurlune-cli",
+  "crates/aurlune-mcp",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Blysspeak"]
+repository = "https://github.com/Blysspeak/aurlune"
+
+[workspace.dependencies]
+aurlune-core = { path = "crates/aurlune-core" }
