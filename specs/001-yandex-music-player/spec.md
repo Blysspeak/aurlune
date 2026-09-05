@@ -8,6 +8,16 @@
 
 **Input**: User description: "Local-first Yandex Music player and sync daemon for Linux (KDE Plasma, Wayland): nightly sync of the user's likes to /Музыка as AAC 192 kbps, playback through the system media controls, a non-Russian-only playback filter, a CLI, a TUI, and an MCP server so Claude can control playback, read the taste profile, pick by mood and download new tracks."
 
+## Clarifications
+
+### Session 2026-09-05
+
+- Q: Кто решает, какие треки подходят под «настроение» — плеер по метаданным или Claude из кандидатов плеера? → A: B, плеер отдаёт фасеты и кандидатов, Claude выбирает; Claude периодически спрашивает у пользователя фидбэк по подборкам, плеер его хранит.
+- Q: Что играет, когда очередь пуста или закончилась? → A: A, чистый shuffle по всей коллекции с учётом фильтра, без правил о повторах.
+- Q: Трек, скачанный Claude из Яндекса, лайкать в Яндексе автоматически или оставить локальным? → A: A, только локально с пометкой «добавил Claude»; лайк только явной командой.
+- Q: Как определять «русский» трек для фильтра? → A: по всем данным трека от Яндекса на усмотрение реализации: кириллица в названии, артисте или альбоме, жанр rus*, язык текста ru если Яндекс его отдаёт; любой признак достаточен; ручной override на трек.
+- Q: Когда Claude включает музыку сам, без команды? → A: по приветствию вроде «привет, давай за работу» и только если сейчас ничего не играет; сессий много, механизм один: новая сессия видит, что музыка уже играет и другая сессия работает, подхватывает управление, но не перебивает и не мешает.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Keep a local copy of my likes (Priority: P1)
@@ -38,7 +48,8 @@ The user starts playback from the terminal and then controls it the way any Plas
 
 **Acceptance Scenarios**:
 
-1. **Given** the daemon is running and the queue is empty, **When** the user runs `lune play`, **Then** a track from the active collection starts within 1 second and the tray widget shows its title, artist and cover.
+1. **Given** the daemon is running and the queue is empty, **When** the user runs `lune play`, **Then** a uniformly random track from the collection (respecting the playback filter) starts within 1 second and the tray widget shows its title, artist and cover.
+6. **Given** the queue has played its last track, **When** it ends, **Then** playback continues with uniformly random tracks from the filtered collection until stopped.
 2. **Given** a track is playing, **When** the user presses the keyboard Play/Pause, Next or Previous media key, **Then** the corresponding action happens within 1 second.
 3. **Given** a track is playing, **When** the track ends, **Then** the next one starts without an audible gap and a desktop notification with cover and title appears.
 4. **Given** the daemon is not running, **When** the user runs any `lune` command, **Then** the daemon is started automatically and the command completes.
@@ -92,9 +103,12 @@ From any Claude Code session the user (or Claude on its own, for example "night 
 
 1. **Given** the MCP server is installed globally, **When** Claude calls the playback tools (play, pause, next, previous, queue, like), **Then** the same effects as the CLI happen and the tool reports the new state.
 2. **Given** a collection with play history, **When** Claude asks for the taste profile, **Then** it receives genres, top artists, decades, and recent listening broken down by count, computed from likes and the local journal.
-3. **Given** a mood request ("calm, no vocals"), **When** Claude asks for candidates, **Then** it receives a ranked list from the local collection first, optionally extended by Yandex recommendations, each with title, artist and why it matched.
-4. **Given** a track not in the collection, **When** Claude asks to download it by Yandex identifier or by search text, **Then** it is downloaded within the disk budget, catalogued and queueable.
-5. **Given** the user allowed autonomous starts, **When** Claude decides to start music, **Then** playback starts through the same tools with no extra prompt, and the play journal records that the start came from the MCP.
+3. **Given** a mood request ("calm, no vocals"), **When** Claude asks for candidates, **Then** it receives structured facets (genre, has lyrics, decade, artist, duration, play and feedback history) and a candidate list from the local collection first, optionally extended by Yandex recommendations; Claude, not the player, decides which fit the mood and explains why.
+6. **Given** Claude has played a selection, **When** it periodically asks the user how the picks landed, **Then** the answer (per track or per session, positive/negative with an optional note) is stored by the player and shows up in the taste profile and in later candidate lists.
+4. **Given** a track not in the collection, **When** Claude asks to download it by Yandex identifier or by search text, **Then** it is downloaded within the disk budget, catalogued as "added by Claude", queueable, and NOT liked in Yandex; a later sync neither removes nor marks it.
+5. **Given** nothing is playing and the user opens a session with a work greeting ("привет, давай за работу"), **When** Claude decides to start music, **Then** playback starts through the same tools with no extra prompt, and the play journal records that the start came from the MCP with the session identity.
+7. **Given** music is already playing because another Claude session (or the user) started it, **When** a new session starts and reads the player state, **Then** it sees that playback is active and who started it, does NOT start, stop or replace the music on its own, and can still run explicit commands the user asks for in that session.
+8. **Given** two sessions issue commands, **When** they arrive, **Then** the single daemon applies them in arrival order; there is no per-session lock and no per-session queue.
 
 ---
 
@@ -121,11 +135,12 @@ Every play (start, completion, skip) is written to a local journal. Nothing is s
 - Track available in Yandex only below the requested quality: fetch the best available and record the actual bitrate in the catalogue.
 - Two tracks with identical artist, album and title: both kept, distinguished by the Yandex identifier; file names get a suffix so nothing is overwritten.
 - Title or artist contains characters illegal in file names (`/`, `:`, control characters): sanitised deterministically, original kept in the catalogue.
-- Language classification unsure (Latin title, Russian artist, or vice versa): treated as Russian when either artist or title is Cyrillic or the Yandex genre is a Russian-specific one; user can override per track.
+- Language classification unsure (Latin title, Russian artist, or vice versa): treated as Russian when any signal fires (Cyrillic in title, artist or album; rus* genre; lyrics language ru); user can override per track.
 - Daemon crashes mid-track: on next command the daemon restarts, the queue is restored, playback resumes from the beginning of the interrupted track.
 - The collection folder is missing or not writable: sync refuses to start and says which path and why; playback of catalogued files still works.
 - Machine sleeps during playback: on wake the daemon is paused, not playing; nothing is auto-resumed.
 - MCP call while the daemon is down: the tool starts the daemon and continues, or reports the failure in one sentence.
+- Several Claude sessions open at once: all talk to the same daemon; only a session that finds silence may start music on its own; the others see "playing, started by session X" and leave it alone unless the user asks.
 
 ## Requirements *(mandatory)*
 
@@ -148,10 +163,11 @@ Playback and desktop integration
 - **FR-010**: System MUST show a desktop notification with cover, title and artist on every track change; the notification MUST be suppressible by a setting.
 - **FR-011**: System MUST start the daemon automatically when any command or tool call needs it.
 - **FR-012**: System MUST restore the queue and the interrupted track after a daemon restart.
+- **FR-012a**: When the queue is empty or exhausted, the system MUST continue with uniformly random tracks from the collection that pass the playback filter; no album continuation and no recent-repeat avoidance.
 
 Filter
 
-- **FR-013**: System MUST classify every catalogued track as Russian-language or not, using Cyrillic in title or artist and Russian-specific Yandex genres, with a per-track manual override.
+- **FR-013**: System MUST classify every catalogued track as Russian-language or not using all track data Yandex returns: any Cyrillic in title, artist or album, a Russian-specific Yandex genre (rus* family), or a lyrics language of `ru` when Yandex exposes it; any single signal is sufficient. A per-track manual override MUST win over the automatic class, and the classification rule MUST be re-runnable over the whole catalogue when it changes.
 - **FR-014**: System MUST provide a playback filter "non-Russian only", on by default, applied to automatic track selection but not to explicit user or Claude choices, and never to sync.
 
 CLI and TUI
@@ -166,9 +182,11 @@ Claude integration
 
 - **FR-020**: System MUST provide an MCP server, installable globally for the user's Claude sessions, exposing playback control, now-playing, queue management, search, download, taste profile, and mood-based candidate selection.
 - **FR-021**: The taste profile MUST be computed from likes plus the local play journal and report genres, top artists, decades, and recent listening with counts.
-- **FR-022**: Mood-based selection MUST rank candidates from the local collection first and MAY extend with Yandex recommendations or Yandex search results, each candidate carrying title, artist, source and the reason it matched.
-- **FR-023**: Download via MCP MUST respect the disk budget and catalogue the track like a synced one, flagged as "added by Claude" with the date.
-- **FR-024**: Autonomous starts by Claude MUST be allowed by default and MUST be journaled with source "mcp".
+- **FR-022**: The player MUST NOT interpret moods itself; it MUST expose structured facets (genre, has lyrics, decade, artist, duration, play history, feedback) and return candidate lists filtered by those facets from the local collection first, optionally extended with Yandex recommendations or Yandex search results, each candidate carrying title, artist, source and the facet values that matched. Mood interpretation is done by Claude.
+- **FR-022a**: The player MUST accept and store user feedback on selections (per track or per session; positive/negative plus optional free-text note, who asked, when) and MUST include it in the taste profile and in candidate lists so Claude can ask the user periodically and adapt.
+- **FR-023**: Download via MCP MUST respect the disk budget and catalogue the track like a synced one, flagged as "added by Claude" with the date. It MUST NOT be liked in Yandex automatically; it becomes liked only through an explicit `like` by the user or Claude on request. Sync MUST leave such tracks untouched (they are not un-liked likes).
+- **FR-024**: Autonomous starts by Claude MUST be allowed by default, MUST happen only when nothing is playing (a paused or stopped player counts as not playing only if the pause is older than a configurable idle period, default 30 minutes), MUST be journaled with source "mcp" and the session identity.
+- **FR-024a**: There MUST be exactly one player daemon per user shared by all Claude sessions, the CLI and the desktop controls; the MCP state tool MUST report whether playback is active and which source or session started it, so a newly opened session attaches to the running music instead of competing with it. Explicit user commands from any session are always honoured, in arrival order.
 
 Journal and privacy
 
@@ -182,9 +200,10 @@ Journal and privacy
 - **Collection**: the set of Tracks with a file on disk under the collection root; has a disk budget and a usage figure.
 - **Queue**: ordered list of Tracks to play next, with the current position; survives daemon restarts.
 - **Play event**: one journal row: Track, started-at, outcome (completed, skipped, stopped), elapsed, source.
+- **Feedback**: one user verdict on a selection: Track or session, positive/negative, optional note, recorded-at, asked-by (mcp); feeds the Taste profile.
 - **Sync run**: one execution: started-at, finished-at, outcome, counts (new, marked un-liked, failed), error text.
 - **Filter**: named playback constraint (currently "non-Russian only") with an on/off state.
-- **Taste profile**: derived view over Tracks and Play events, never stored, recomputed on request.
+- **Taste profile**: derived view over Tracks, Play events and Feedback, never stored, recomputed on request.
 
 ## Success Criteria *(mandatory)*
 
@@ -203,7 +222,7 @@ Journal and privacy
 
 - Single user, single machine: Arch Linux with KDE Plasma on Wayland; one collection root, `/Музыка`, already created and writable by the user.
 - The Yandex Music subscription (Plus) stays active; the token in `~/.config/ym/token` is refreshed by the user when it expires.
-- "Russian-language" is decided from metadata (Cyrillic in title or artist, Russian-specific genres such as rusrap, ruspop, rusrock), not from audio; the user can override per track.
+- "Russian-language" is decided from Yandex metadata only (Cyrillic in title, artist or album; rus* genres such as rusrap, ruspop, rusrock; lyrics language when provided), never from audio; the user can override per track. The owner delegated the exact rule to implementation.
 - The nightly sync hour defaults to 04:00 local time.
 - Disk budget covers only the collection root; catalogue and covers are small and live in the user's config/data directory.
 - Only the liked list is synced in this version; playlists, full albums of liked artists, Yandex recommendations as a sync source, and Yandex listening history import are out of scope.
