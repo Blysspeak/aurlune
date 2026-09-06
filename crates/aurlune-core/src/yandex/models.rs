@@ -130,29 +130,81 @@ pub struct LyricsInfo {
 /// A full track object, as returned by both the batched `/tracks` lookup
 /// and `/search`. The two endpoints serialise `id` differently (string vs
 /// number, see the module doc) but are otherwise the same shape.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// `Deserialize` is hand-written rather than derived (see
+/// [`FullTrackFields`] below): a real `/search` response has been observed
+/// to repeat the `albums` key twice inside one track object (T033's live
+/// smoke run against the real API, `au search "duplicate field albums"`),
+/// and serde-derive's generated visitor rejects any repeated field with
+/// `"duplicate field albums"` because it streams the map directly off the
+/// wire deserializer. Routing through [`serde_json::Value`] first sidesteps
+/// that: building the `Value`'s map is a plain `insert`, so a repeated key
+/// collapses to its last occurrence (matching every other JSON
+/// implementation's undefined-but-conventional behaviour) before
+/// `FullTrackFields`'s derived impl ever sees the map.
+#[derive(Debug, Clone)]
 pub struct FullTrack {
-    #[serde(deserialize_with = "flexible_i64")]
     pub id: i64,
     pub title: String,
-    #[serde(default)]
     pub artists: Vec<Artist>,
-    #[serde(default)]
     pub albums: Vec<Album>,
-    #[serde(rename = "durationMs")]
     pub duration_ms: Option<i64>,
-    #[serde(rename = "coverUri")]
     pub cover_uri: Option<String>,
-    #[serde(rename = "lyricsAvailable")]
     pub lyrics_available: Option<bool>,
-    #[serde(rename = "lyricsInfo")]
     pub lyrics_info: Option<LyricsInfo>,
     /// `/search` puts `contentWarning` directly on the track as well as
     /// inside `albums[]` (batched `/tracks` only has the album-level one,
     /// see [`Album::content_warning`]).
-    #[serde(rename = "contentWarning")]
     pub content_warning: Option<String>,
     pub available: Option<bool>,
+}
+
+/// The actual wire shape of [`FullTrack`], derived so serde does the field
+/// mapping; only reached via an already-deduplicated [`serde_json::Value`]
+/// (see [`FullTrack`]'s `Deserialize` impl below), never directly off the
+/// wire deserializer.
+#[derive(Debug, Clone, Deserialize)]
+struct FullTrackFields {
+    #[serde(deserialize_with = "flexible_i64")]
+    id: i64,
+    title: String,
+    #[serde(default)]
+    artists: Vec<Artist>,
+    #[serde(default)]
+    albums: Vec<Album>,
+    #[serde(rename = "durationMs")]
+    duration_ms: Option<i64>,
+    #[serde(rename = "coverUri")]
+    cover_uri: Option<String>,
+    #[serde(rename = "lyricsAvailable")]
+    lyrics_available: Option<bool>,
+    #[serde(rename = "lyricsInfo")]
+    lyrics_info: Option<LyricsInfo>,
+    #[serde(rename = "contentWarning")]
+    content_warning: Option<String>,
+    available: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for FullTrack {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let fields = FullTrackFields::deserialize(value).map_err(serde::de::Error::custom)?;
+        Ok(FullTrack {
+            id: fields.id,
+            title: fields.title,
+            artists: fields.artists,
+            albums: fields.albums,
+            duration_ms: fields.duration_ms,
+            cover_uri: fields.cover_uri,
+            lyrics_available: fields.lyrics_available,
+            lyrics_info: fields.lyrics_info,
+            content_warning: fields.content_warning,
+            available: fields.available,
+        })
+    }
 }
 
 /// `GET /tracks?track-ids=...` batched response envelope: a bare array of

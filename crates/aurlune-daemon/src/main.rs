@@ -10,6 +10,7 @@ use aurlune_core::config;
 use aurlune_core::sync::runner::SyncRunner;
 use aurlune_core::yandex::client::YandexClient;
 use aurluned::DaemonConfig;
+use aurluned::mpris::DbusDesktop;
 use aurluned::mpv::Mpv;
 use aurluned::notify::DesktopNotifier;
 use aurluned::player::Player;
@@ -48,6 +49,26 @@ async fn main() -> anyhow::Result<()> {
     let notifier = Box::new(DesktopNotifier::new(notifications_enabled));
     let player = Player::start(pool.clone(), mpv, notifier).await?;
     player.spawn_event_loop();
+
+    // FIX-MPRIS: registers org.mpris.MediaPlayer2.aurlune on the session
+    // bus, sharing this same `player` (an `Arc` clone, via `Arc<Player>`'s
+    // `PlayerControl` impl in player.rs) as the interface mpris-server
+    // calls back into -- inbound mpris calls and this daemon's own
+    // PropertiesChanged/Seeked pushes (player.rs) both then reach the one
+    // live player. A missing or unreachable session bus (headless run,
+    // most CI/test environments) degrades to the `NoopDesktop` `player`
+    // already holds from `Player::start`, rather than aborting the daemon
+    // -- MPRIS is a convenience, never the control socket (mpris.rs's own
+    // `DbusDesktop::connect` doc).
+    match DbusDesktop::connect(Arc::clone(&player)).await {
+        Ok(desktop) => player.set_desktop(Box::new(desktop)).await,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "failed to register org.mpris.MediaPlayer2.aurlune on the session bus; MPRIS pushes disabled"
+            );
+        }
+    }
 
     // T042: nightly sync, re-armed after every run against the system
     // clock -- `scheduler.rs`'s own doc has the full FR-003 rationale.

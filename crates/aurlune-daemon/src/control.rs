@@ -22,7 +22,7 @@
 //! `like`/`unlike` (local write direct-SQL against `tracks.liked` /
 //! `catalogue::tracks::mark_unliked`, plus a live `yandex::likes::like`/
 //! `unlike` call built from the new `SyncRunner::account_uid`/
-//! `likes_http` -- both fall back to a queued `pending_likes` row, never a
+//! `yandex_client` -- both fall back to a queued `pending_likes` row, never a
 //! failed response, per FR-017; see [`like_response`]'s doc). T037 adds
 //! `history` (a `play_events` join against `tracks`, same one-row-at-a-
 //! time join `queue_items` already uses, newest-first; see
@@ -1088,11 +1088,11 @@ async fn remote_like_outcome(
         }
     };
 
-    let http = state.sync_runner.likes_http();
+    let http = state.sync_runner.yandex_client();
     let result = if want_liked {
-        likes::like(&http, &state.pool, uid, track_id, album_id).await
+        likes::like(http, &state.pool, uid, track_id, album_id).await
     } else {
-        likes::unlike(&http, &state.pool, uid, track_id, album_id).await
+        likes::unlike(http, &state.pool, uid, track_id, album_id).await
     };
 
     match result {
@@ -1105,9 +1105,9 @@ async fn remote_like_outcome(
 }
 
 /// Queues one `pending_likes` row directly (mirrors
-/// `yandex::likes`'s own private `enqueue_pending` -- not `pub`, and this
-/// task's file list does not extend `likes.rs`, see that module's doc on
-/// the pending-queue schema). Only reached from [`remote_like_outcome`]
+/// `yandex::likes`'s own private `enqueue_pending`, which stays private --
+/// see that module's doc on the pending-queue schema). Only reached from
+/// [`remote_like_outcome`]
 /// when the account uid itself could not be resolved, one step earlier
 /// than where `yandex::likes::like`/`unlike` would have queued the same
 /// row for the same reason.

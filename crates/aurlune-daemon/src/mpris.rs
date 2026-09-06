@@ -19,6 +19,7 @@
 //! manual check, not something `cargo test` attempts.
 
 use std::future::Future;
+use std::pin::Pin;
 
 use aurlune_core::protocol::Track;
 use mpris_server::{
@@ -125,6 +126,15 @@ pub fn metadata_for_track(track: &Track) -> Metadata {
     }
 
     builder.build()
+}
+
+/// The `Metadata` MPRIS sends when nothing is loaded: just `mpris:trackid`
+/// set to [`TrackId::NO_TRACK`], no other keys. Shared by
+/// [`PlayerInterface::metadata`] below and by `player.rs`'s desktop-push
+/// wiring (FIX-MPRIS) so both build the exact same "nothing playing"
+/// value instead of duplicating this two-line construction.
+pub fn no_track_metadata() -> Metadata {
+    Metadata::builder().trackid(TrackId::NO_TRACK).build()
 }
 
 /// Bridges [`PlayerControl`] to `mpris-server`'s `RootInterface`/
@@ -274,7 +284,7 @@ impl<P: PlayerControl> PlayerInterface for MprisPlayer<P> {
         let snapshot = self.control.snapshot().await;
         Ok(match &snapshot.track {
             Some(track) => metadata_for_track(track),
-            None => Metadata::builder().trackid(TrackId::NO_TRACK).build(),
+            None => no_track_metadata(),
         })
     }
 
@@ -344,13 +354,23 @@ pub enum DesktopError {
 /// unlike `notify.rs`'s `Notifier`, a `DbusDesktop` is expected to be
 /// shared (`Arc`) across whatever concurrently reports track and state
 /// changes.
+///
+/// Returns a boxed future (`Pin<Box<dyn Future<..> + Send + 'a>>`) rather
+/// than a plain RPITIT (`-> impl Future<..> + Send`): `player.rs` (FIX-MPRIS)
+/// stores this behind `Mutex<Box<dyn Desktop>>`, and a trait with an RPITIT
+/// method is not dyn-compatible (the returned future has no nameable,
+/// object-safe type) -- the exact same reason `notify.rs`'s `Notifier`
+/// trait already uses this shape; see its doc.
 pub trait Desktop: Send + Sync {
     fn properties_changed(
         &self,
         properties: Vec<Property>,
-    ) -> impl Future<Output = Result<(), DesktopError>> + Send;
+    ) -> Pin<Box<dyn Future<Output = Result<(), DesktopError>> + Send + '_>>;
 
-    fn seeked(&self, position_ms: i64) -> impl Future<Output = Result<(), DesktopError>> + Send;
+    fn seeked(
+        &self,
+        position_ms: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DesktopError>> + Send + '_>>;
 }
 
 /// Production [`Desktop`]: a live `mpris-server` [`Server`] registered on
@@ -372,20 +392,30 @@ impl<P: PlayerControl + 'static> DbusDesktop<P> {
 }
 
 impl<P: PlayerControl + 'static> Desktop for DbusDesktop<P> {
-    async fn properties_changed(&self, properties: Vec<Property>) -> Result<(), DesktopError> {
-        self.server
-            .properties_changed(properties)
-            .await
-            .map_err(DesktopError::PropertiesChanged)
+    fn properties_changed(
+        &self,
+        properties: Vec<Property>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DesktopError>> + Send + '_>> {
+        Box::pin(async move {
+            self.server
+                .properties_changed(properties)
+                .await
+                .map_err(DesktopError::PropertiesChanged)
+        })
     }
 
-    async fn seeked(&self, position_ms: i64) -> Result<(), DesktopError> {
-        self.server
-            .emit(Signal::Seeked {
-                position: Time::from_millis(position_ms),
-            })
-            .await
-            .map_err(DesktopError::Seeked)
+    fn seeked(
+        &self,
+        position_ms: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DesktopError>> + Send + '_>> {
+        Box::pin(async move {
+            self.server
+                .emit(Signal::Seeked {
+                    position: Time::from_millis(position_ms),
+                })
+                .await
+                .map_err(DesktopError::Seeked)
+        })
     }
 }
 
@@ -394,11 +424,17 @@ impl<P: PlayerControl + 'static> Desktop for DbusDesktop<P> {
 pub struct NoopDesktop;
 
 impl Desktop for NoopDesktop {
-    async fn properties_changed(&self, _properties: Vec<Property>) -> Result<(), DesktopError> {
-        Ok(())
+    fn properties_changed(
+        &self,
+        _properties: Vec<Property>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DesktopError>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
     }
 
-    async fn seeked(&self, _position_ms: i64) -> Result<(), DesktopError> {
-        Ok(())
+    fn seeked(
+        &self,
+        _position_ms: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DesktopError>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
     }
 }

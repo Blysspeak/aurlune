@@ -22,7 +22,9 @@
 //! outside this task's file list.
 #![allow(dead_code)]
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 use notify_rust::Notification;
 use thiserror::Error;
@@ -105,8 +107,21 @@ pub enum NotifyError {
 /// Shows (or updates) the notification for a track change. Implementors
 /// MUST return `Ok(())` when notifications are disabled rather than
 /// erroring -- "disabled" is not a failure.
+///
+/// Returns a boxed future (`Pin<Box<dyn Future<..> + Send + 'a>>`) rather
+/// than being declared `async fn` directly: `player.rs` stores this
+/// behind `Mutex<Box<dyn Notifier>>`, and a plain `async fn` in a trait
+/// cannot be used through `dyn` (its returned future has no nameable,
+/// object-safe type). This is the manual equivalent of what the
+/// `async-trait` crate generates, without adding that as a dependency.
+/// See [`DesktopNotifier::notify`]'s doc for why this must be async at
+/// all: FIX-NOTIFY (the blocking `notify-rust` call it replaced panicked
+/// the daemon's tokio runtime).
 pub trait Notifier: Send {
-    fn notify(&mut self, track: &TrackNotification) -> Result<(), NotifyError>;
+    fn notify<'a>(
+        &'a mut self,
+        track: &'a TrackNotification,
+    ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + 'a>>;
 }
 
 /// Production sender: notify-rust over D-Bus. Honours the `notifications`
@@ -138,15 +153,34 @@ impl Notifier for DesktopNotifier {
     /// builds the notification, reusing the last shown id as
     /// `replaces_id` so this call updates that bubble in place, and
     /// remembers the id the desktop handed back for the next call.
-    fn notify(&mut self, track: &TrackNotification) -> Result<(), NotifyError> {
-        if !self.enabled {
-            return Ok(());
-        }
+    ///
+    /// FIX-NOTIFY: uses notify-rust's `show_async`, not the blocking
+    /// `show`. `show` calls notify-rust's own internal `block_on`, which
+    /// (this workspace pulls in `mpris-server` with zbus's `tokio`
+    /// feature, unifying that feature into the one `zbus` this crate also
+    /// gets through notify-rust, see `Cargo.lock`) spins up a second
+    /// tokio runtime and blocks the calling thread on it. Entering a
+    /// runtime from a thread that is already driving one panics with
+    /// "Cannot start a runtime from within a runtime" -- exactly what
+    /// happened every time `player.rs`'s `push_track_notification` (an
+    /// async fn running on a tokio worker thread) called this. `show_async`
+    /// is a plain `async fn` with no `block_on` anywhere in its call
+    /// chain, so `.await`-ing it from a tokio worker thread never
+    /// re-enters a runtime.
+    fn notify<'a>(
+        &'a mut self,
+        track: &'a TrackNotification,
+    ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + 'a>> {
+        Box::pin(async move {
+            if !self.enabled {
+                return Ok(());
+            }
 
-        let notification = build_notification(track, self.last_id);
-        let handle = notification.show().map_err(NotifyError::Show)?;
-        self.last_id = Some(handle.id());
-        Ok(())
+            let notification = build_notification(track, self.last_id);
+            let handle = notification.show_async().await.map_err(NotifyError::Show)?;
+            self.last_id = Some(handle.id());
+            Ok(())
+        })
     }
 }
 
@@ -160,9 +194,12 @@ pub struct NoopNotifier {
 }
 
 impl Notifier for NoopNotifier {
-    fn notify(&mut self, track: &TrackNotification) -> Result<(), NotifyError> {
+    fn notify<'a>(
+        &'a mut self,
+        track: &'a TrackNotification,
+    ) -> Pin<Box<dyn Future<Output = Result<(), NotifyError>> + Send + 'a>> {
         self.sent.push(track.clone());
-        Ok(())
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -234,29 +271,56 @@ mod tests {
         assert_eq!(notification.summary, "Track title");
     }
 
-    #[test]
-    fn noop_notifier_records_without_touching_dbus() {
+    #[tokio::test]
+    async fn noop_notifier_records_without_touching_dbus() {
         let mut notifier = NoopNotifier::default();
         let track = sample_track();
 
-        notifier.notify(&track).expect("noop notify never fails");
+        notifier
+            .notify(&track)
+            .await
+            .expect("noop notify never fails");
 
         assert_eq!(notifier.sent, vec![track]);
     }
 
     /// A disabled `DesktopNotifier` must return `Ok(())` without ever
-    /// reaching `notification.show()` -- this is the only reason
+    /// reaching `notification.show_async()` -- this is the only reason
     /// `DesktopNotifier::notify` is safe to call from `cargo test` at all
     /// (see the module doc: real desktop sessions are off limits here).
-    #[test]
-    fn disabled_desktop_notifier_is_a_dbus_free_no_op() {
+    #[tokio::test]
+    async fn disabled_desktop_notifier_is_a_dbus_free_no_op() {
         let mut notifier = DesktopNotifier::new(false);
         let track = sample_track();
 
         notifier
             .notify(&track)
+            .await
             .expect("disabled notifier never fails");
 
         assert_eq!(notifier.last_id, None);
+    }
+
+    /// FIX-NOTIFY regression proof: `Notifier::notify` must be callable
+    /// from a worker thread of a genuine multi-thread tokio runtime -- the
+    /// same runtime flavor `#[tokio::main]` gives `player.rs`'s
+    /// `push_track_notification` -- without panicking. Before this fix,
+    /// `DesktopNotifier::notify` called notify-rust's blocking `show()`,
+    /// which calls notify-rust's own `block_on` and panics with "Cannot
+    /// start a runtime from within a runtime" the instant it runs on a
+    /// tokio worker thread, regardless of whether a real D-Bus session
+    /// answers. `NoopNotifier` stands in for the D-Bus round trip (per
+    /// the harness rule, `cargo test` never dials a real desktop
+    /// session); this exercises the exact async call shape the daemon
+    /// now uses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn notify_does_not_panic_a_multi_thread_runtime_worker() {
+        let mut notifier = NoopNotifier::default();
+        let track = sample_track();
+
+        notifier
+            .notify(&track)
+            .await
+            .expect("noop notify never fails");
     }
 }

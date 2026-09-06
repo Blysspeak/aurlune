@@ -12,7 +12,9 @@
 //! `tests/live_smoke.rs`.
 
 use aurlune_core::catalogue::db;
-use aurlune_core::yandex::likes::{self, LikesHttp, RemoteOutcome, ShortTrack};
+use aurlune_core::yandex::client::YandexClient;
+use aurlune_core::yandex::likes::{self, RemoteOutcome};
+use aurlune_core::yandex::models::ShortTrack;
 use sqlx::{Row, SqlitePool};
 use wiremock::matchers::{body_string, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -25,8 +27,18 @@ const TRACKS_BATCH_FIXTURE: &str = include_str!("fixtures/tracks_batch.json");
 /// (`fixtures/README.md`).
 const UID: i64 = 123_456_789;
 
-async fn http_against(server: &MockServer) -> LikesHttp {
-    LikesHttp::new(server.uri(), "y0_test-token")
+/// A [`ShortTrack`] with only `id`/`album_id` set, `timestamp: None` --
+/// this test module never asserts on `timestamp`.
+fn short_track(id: i64, album_id: i64) -> ShortTrack {
+    ShortTrack {
+        id,
+        album_id,
+        timestamp: None,
+    }
+}
+
+async fn http_against(server: &MockServer) -> YandexClient {
+    YandexClient::with_base_url("y0_test-token", server.uri()).expect("build YandexClient")
 }
 
 /// A freshly migrated, empty temp catalogue DB (both `0001_init.sql` and
@@ -98,20 +110,10 @@ async fn liked_short_reads_the_three_fixture_tracks() {
         .expect("liked_short should parse the fixture");
 
     assert_eq!(tracks.len(), 3);
-    assert_eq!(
-        tracks[0],
-        ShortTrack {
-            id: 108_088_677,
-            album_id: 25_628_771
-        }
-    );
-    assert_eq!(
-        tracks[2],
-        ShortTrack {
-            id: 147_905_229,
-            album_id: 40_526_405
-        }
-    );
+    assert_eq!(tracks[0].id, 108_088_677);
+    assert_eq!(tracks[0].album_id, 25_628_771);
+    assert_eq!(tracks[2].id, 147_905_229);
+    assert_eq!(tracks[2].album_id, 40_526_405);
 }
 
 #[tokio::test]
@@ -125,12 +127,7 @@ async fn tracks_full_batches_51_ids_into_two_calls() {
         .mount_as_scoped(&server)
         .await;
 
-    let ids: Vec<ShortTrack> = (1..=51)
-        .map(|n| ShortTrack {
-            id: n,
-            album_id: n * 10,
-        })
-        .collect();
+    let ids: Vec<ShortTrack> = (1..=51).map(|n| short_track(n, n * 10)).collect();
 
     let http = http_against(&server).await;
     let tracks = likes::tracks_full(&http, &ids)

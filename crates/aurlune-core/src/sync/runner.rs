@@ -52,7 +52,7 @@ use crate::sync::downloader::{DownloadItem, DownloadOutcome, Downloader, Downloa
 use crate::sync::planner;
 use crate::yandex::client::{ClientError, YandexClient};
 use crate::yandex::download::{DownloadInfo, DownloadTicket, Quality, pick_quality};
-use crate::yandex::likes::{self, LikesHttp};
+use crate::yandex::likes;
 use crate::yandex::models::{
     AccountStatusResponse, DownloadInfoResponse, FullTrack, LikesResponse, ShortTrack,
 };
@@ -60,8 +60,10 @@ use crate::yandex::search;
 
 /// Yandex batches full-track metadata lookups at most this many ids per
 /// call (research.md R1/R12; matches `yandex::likes::tracks_full`'s own
-/// constant, kept local here rather than shared since that module's types
-/// are its own private duplicates, see its module doc).
+/// `BATCH_SIZE` constant, kept local here since this method returns raw
+/// `serde_json::Value` for `tracks::upsert`'s `raw_json` rather than
+/// `likes::tracks_full`'s typed `Vec<FullTrack>` -- a different enough
+/// shape that sharing one function was not worth coupling the two).
 const METADATA_BATCH_SIZE: usize = 50;
 /// Spacing between successive metadata batch calls (research.md R1/R12).
 const METADATA_BATCH_SPACING: Duration = Duration::from_millis(100);
@@ -305,20 +307,25 @@ impl SyncRunner {
     /// `like`/`unlike` need one outside of a sync pass (where
     /// [`Self::fetch_liked`] already produced one for free); this is the
     /// same single call, exposed for that caller rather than duplicated.
+    /// Kept as a direct `get_json` call (rather than forwarding to
+    /// [`likes::account_uid`]) since that one returns `LikesError`, not
+    /// [`ClientError`], and this method's `Result<i64, ClientError>`
+    /// signature is relied on by callers -- see this task's note on
+    /// keeping signature changes minimal.
     pub async fn account_uid(&self) -> Result<i64, ClientError> {
         let account: AccountStatusResponse = self.yandex.get_json("/account/status", &[]).await?;
         Ok(account.result.account.uid)
     }
 
-    /// A [`LikesHttp`] built from the same base URL/token as `self.yandex`
-    /// -- the exact same construction [`Self::retry_pending_likes`] already
-    /// uses (see its own doc for why `yandex::likes` still needs its own
-    /// client type rather than `YandexClient` itself). Exposed so T034's
-    /// control-socket `like`/`unlike` can call `yandex::likes::like`/
+    /// The same `YandexClient` `self.yandex` already holds. Exposed so
+    /// T034's control-socket `like`/`unlike` can call `yandex::likes::like`/
     /// `unlike` directly against the daemon's own configured API, without
     /// `aurlune-daemon` needing to know a token or a base URL at all.
-    pub fn likes_http(&self) -> LikesHttp {
-        LikesHttp::new(self.yandex.url(""), self.token.clone())
+    /// `yandex::likes` used to need its own client type for this (see that
+    /// module's doc: folded onto `YandexClient` for
+    /// `cce2e90f-d295-47c3-9fc8-2c5fcaf07e9b`).
+    pub fn yandex_client(&self) -> &YandexClient {
+        &self.yandex
     }
 
     /// `GET /search?text=&type=track&page=0&page-size=<limit>`
@@ -606,11 +613,9 @@ impl SyncRunner {
     }
 
     /// Drains `pending_likes` against the live API (spec FR-017: "retried
-    /// on the next sync when offline"). Built from the same token/base URL
-    /// as `self.yandex` via [`YandexClient::url`], since `yandex::likes`
-    /// still carries its own self-contained `LikesHttp` rather than
-    /// `YandexClient` itself (see that module's doc for why, and the
-    /// integrator note on folding it later).
+    /// on the next sync when offline"), against `self.yandex` directly now
+    /// that `yandex::likes` is folded onto `YandexClient` instead of
+    /// carrying its own self-contained HTTP client.
     ///
     /// Best-effort and infallible from the caller's point of view: a
     /// `pending_likes` row that still cannot reach Yandex just stays
@@ -618,8 +623,7 @@ impl SyncRunner {
     /// logged rather than turned into a run failure — a stuck retry queue
     /// must never block the rest of a sync.
     async fn retry_pending_likes(&self, uid: i64) {
-        let http = LikesHttp::new(self.yandex.url(""), self.token.clone());
-        match likes::retry_pending(&http, &self.pool, uid).await {
+        match likes::retry_pending(&self.yandex, &self.pool, uid).await {
             Ok(summary) if summary.retried > 0 || summary.still_pending > 0 => {
                 tracing::info!(
                     retried = summary.retried,

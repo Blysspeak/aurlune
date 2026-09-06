@@ -1,203 +1,56 @@
 //! Likes list fetch and like/unlike remote calls.
 //!
-//! T014 (`yandex::client` / `yandex::models`) is being written concurrently
-//! by another executor; at the time this module was built both files were
-//! still empty stand-ins (doc comment only). To stay independently
-//! compilable and testable, this module defines its own minimal HTTP client
-//! (`LikesHttp`) and DTOs (`ShortTrack`, `FullTrack`) instead of reaching
-//! into `client.rs` / `models.rs`. **The integrator should fold these into
-//! the shared `YandexClient` / model types once T014 lands and delete the
-//! duplicates here** — see the T015 task report for the exact list.
+//! Folded onto the canonical [`crate::yandex::client::YandexClient`] and
+//! [`crate::yandex::models`] (integrator note `aurlune:phase3-integrator:T014-T022`
+//! plus task `cce2e90f-d295-47c3-9fc8-2c5fcaf07e9b`): this module used to
+//! carry its own private HTTP client (`LikesHttp`) and DTOs (`ShortTrack`,
+//! `FullTrack`) because it was written while `client.rs`/`models.rs` were
+//! still empty stand-ins. Both are gone now -- every function here takes
+//! `&YandexClient` and returns/accepts `yandex::models` types. `YandexClient`
+//! gained [`crate::yandex::client::YandexClient::post_form`] for this fold,
+//! since `like`/`unlike` need a form-urlencoded `POST` that `get_json`
+//! doesn't cover.
 //!
-//! T033 adds [`like`]/[`unlike`] on top of the same self-contained
-//! `LikesHttp` (still not folded — see `au search aurlune:phase3-integrator`
-//! for the integrator's note deferring the fold to after phases 4-9), plus
-//! the `pending_likes` retry queue (spec FR-017): a live like/unlike call
-//! that fails (offline, or Yandex rejects it) is recorded in
-//! `migrations/0002_pending_likes.sql` instead of being lost, and
-//! [`retry_pending`] drains that table — called from `sync/runner.rs` once
-//! a sync run's likes fetch proves the machine is online again.
-
-use std::time::Duration;
+//! [`like`]/[`unlike`] also own the `pending_likes` retry queue (spec
+//! FR-017): a live like/unlike call that fails (offline, or Yandex rejects
+//! it) is recorded in `migrations/0002_pending_likes.sql` instead of being
+//! lost, and [`retry_pending`] drains that table -- called from
+//! `sync/runner.rs` once a sync run's likes fetch proves the machine is
+//! online again.
 
 use chrono::Utc;
-use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
 
-/// Yandex batches full-track metadata lookups at most this many ids per call
-/// (research.md R1/R12).
+use crate::yandex::client::{ClientError, YandexClient};
+use crate::yandex::models::{
+    AccountStatusResponse, FullTrack, LikesResponse, ShortTrack, TracksBatchResponse,
+};
+
+/// Yandex batches full-track metadata lookups at most this many ids per
+/// call (research.md R1/R12).
 const BATCH_SIZE: usize = 50;
 /// Spacing between successive metadata batch calls (research.md R1/R12).
-const BATCH_SPACING: Duration = Duration::from_millis(100);
-
-const DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36";
+const BATCH_SPACING: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Debug, thiserror::Error)]
 pub enum LikesError {
-    #[error("request to Yandex failed: {0}")]
-    Request(#[source] reqwest::Error),
-    #[error("Yandex responded with status {0}")]
-    Status(u16),
-    #[error("failed to decode Yandex response: {0}")]
-    Decode(#[source] reqwest::Error),
+    #[error("Yandex Music API request failed: {0}")]
+    Client(#[from] ClientError),
     #[error("pending-likes catalogue storage error: {0}")]
     Db(#[source] sqlx::Error),
 }
 
-/// Minimal stand-in for the shared Yandex HTTP client that T014 owns
-/// (`OAuth` header, desktop user agent, injectable base URL for tests).
-pub struct LikesHttp {
-    http: reqwest::Client,
-    base_url: String,
-    token: String,
-}
-
-impl LikesHttp {
-    pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
-        Self {
-            http: reqwest::Client::new(),
-            base_url: base_url.into(),
-            token: token.into(),
-        }
-    }
-
-    async fn get_json<T>(&self, path_and_query: &str) -> Result<T, LikesError>
-    where
-        T: serde::de::DeserializeOwned,
-    {
-        let url = format!("{}{}", self.base_url, path_and_query);
-        let response = self
-            .http
-            .get(url)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("OAuth {}", self.token),
-            )
-            .header(reqwest::header::USER_AGENT, DESKTOP_USER_AGENT)
-            .send()
-            .await
-            .map_err(LikesError::Request)?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(LikesError::Status(status.as_u16()));
-        }
-        response.json::<T>().await.map_err(LikesError::Decode)
-    }
-
-    /// `POST path_and_query` with a form-urlencoded `body` (research.md
-    /// R1's `track-ids=id:albumId` shape for like/unlike). Only the status
-    /// matters to callers here — success or not — so unlike [`get_json`]
-    /// there is no response body to decode.
-    async fn post_form(&self, path_and_query: &str, body: &str) -> Result<(), LikesError> {
-        let url = format!("{}{}", self.base_url, path_and_query);
-        let response = self
-            .http
-            .post(url)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("OAuth {}", self.token),
-            )
-            .header(reqwest::header::USER_AGENT, DESKTOP_USER_AGENT)
-            .header(
-                reqwest::header::CONTENT_TYPE,
-                "application/x-www-form-urlencoded",
-            )
-            .body(body.to_string())
-            .send()
-            .await
-            .map_err(LikesError::Request)?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(LikesError::Status(status.as_u16()));
-        }
-        Ok(())
-    }
-}
-
-/// A liked track as returned by `/users/{uid}/likes/tracks`: id + album id
-/// only (the `id:albumId` pair every other endpoint wants).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub struct ShortTrack {
-    #[serde(deserialize_with = "id_from_str")]
-    pub id: i64,
-    #[serde(rename = "albumId", deserialize_with = "id_from_str")]
-    pub album_id: i64,
-}
-
-/// Minimal projection of a `/tracks` full-track response, enough to prove
-/// batching; the full field set (artists, album, genre, lyrics, ...) belongs
-/// in T014's `models.rs`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct FullTrack {
-    #[serde(deserialize_with = "id_from_str")]
-    pub id: i64,
-    pub title: String,
-}
-
-/// Yandex ids arrive as JSON strings (`"108088677"`); accept a bare number
-/// too so this survives if that ever changes.
-fn id_from_str<'de, D>(deserializer: D) -> Result<i64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum IdRepr {
-        Str(String),
-        Num(i64),
-    }
-    match IdRepr::deserialize(deserializer)? {
-        IdRepr::Str(s) => s.parse().map_err(serde::de::Error::custom),
-        IdRepr::Num(n) => Ok(n),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct AccountStatusResponse {
-    result: AccountStatusResult,
-}
-
-#[derive(Debug, Deserialize)]
-struct AccountStatusResult {
-    account: AccountStatusAccount,
-}
-
-#[derive(Debug, Deserialize)]
-struct AccountStatusAccount {
-    uid: i64,
-}
-
 /// `GET /account/status` -> `result.account.uid`.
-pub async fn account_uid(http: &LikesHttp) -> Result<i64, LikesError> {
-    let response: AccountStatusResponse = http.get_json("/account/status").await?;
+pub async fn account_uid(http: &YandexClient) -> Result<i64, LikesError> {
+    let response: AccountStatusResponse = http.get_json("/account/status", &[]).await?;
     Ok(response.result.account.uid)
 }
 
-#[derive(Debug, Deserialize)]
-struct LikesTracksResponse {
-    result: LikesTracksResult,
-}
-
-#[derive(Debug, Deserialize)]
-struct LikesTracksResult {
-    library: LikesLibrary,
-}
-
-#[derive(Debug, Deserialize)]
-struct LikesLibrary {
-    tracks: Vec<ShortTrack>,
-}
-
 /// `GET /users/{uid}/likes/tracks` -> `result.library.tracks[]`.
-pub async fn liked_short(http: &LikesHttp, uid: i64) -> Result<Vec<ShortTrack>, LikesError> {
+pub async fn liked_short(http: &YandexClient, uid: i64) -> Result<Vec<ShortTrack>, LikesError> {
     let path = format!("/users/{uid}/likes/tracks");
-    let response: LikesTracksResponse = http.get_json(&path).await?;
+    let response: LikesResponse = http.get_json(&path, &[]).await?;
     Ok(response.result.library.tracks)
-}
-
-#[derive(Debug, Deserialize)]
-struct FullTracksResponse {
-    result: Vec<FullTrack>,
 }
 
 /// `GET /tracks?track-ids=id:albumId,...`, batched by `BATCH_SIZE` with
@@ -205,7 +58,7 @@ struct FullTracksResponse {
 /// undocumented API; no rate limit is documented but mediasave's history
 /// shows 429s under bursts).
 pub async fn tracks_full(
-    http: &LikesHttp,
+    http: &YandexClient,
     ids: &[ShortTrack],
 ) -> Result<Vec<FullTrack>, LikesError> {
     let mut out = Vec::with_capacity(ids.len());
@@ -218,8 +71,9 @@ pub async fn tracks_full(
             .map(|t| format!("{}:{}", t.id, t.album_id))
             .collect::<Vec<_>>()
             .join(",");
-        let path = format!("/tracks?track-ids={track_ids}");
-        let response: FullTracksResponse = http.get_json(&path).await?;
+        let response: TracksBatchResponse = http
+            .get_json("/tracks", &[("track-ids", track_ids.as_str())])
+            .await?;
         out.extend(response.result);
     }
     Ok(out)
@@ -276,7 +130,7 @@ pub enum RemoteOutcome {
 /// requires the local like to stand regardless of whether Yandex could be
 /// reached, only reporting the remote state as pending.
 pub async fn like(
-    http: &LikesHttp,
+    http: &YandexClient,
     pool: &SqlitePool,
     uid: i64,
     track_id: i64,
@@ -288,7 +142,7 @@ pub async fn like(
 /// `POST /users/{uid}/likes/tracks/remove`, same body shape and queueing
 /// rule as [`like`].
 pub async fn unlike(
-    http: &LikesHttp,
+    http: &YandexClient,
     pool: &SqlitePool,
     uid: i64,
     track_id: i64,
@@ -298,7 +152,7 @@ pub async fn unlike(
 }
 
 async fn set_remote(
-    http: &LikesHttp,
+    http: &YandexClient,
     pool: &SqlitePool,
     uid: i64,
     track_id: i64,
@@ -307,9 +161,9 @@ async fn set_remote(
 ) -> Result<RemoteOutcome, LikesError> {
     let path = format!("/users/{uid}/likes/tracks/{}", action.endpoint_segment());
     let body = format!("track-ids={track_id}:{album_id}");
-    match http.post_form(&path, &body).await {
+    match http.post_form(&path, body).await {
         Ok(()) => Ok(RemoteOutcome::Ok),
-        Err(_request_error) => {
+        Err(_client_error) => {
             enqueue_pending(pool, track_id, album_id, action).await?;
             Ok(RemoteOutcome::Pending)
         }
@@ -352,7 +206,7 @@ pub struct RetrySummary {
 /// fetch has already proven the machine is online — spec FR-017: "retried
 /// on the next sync when offline".
 pub async fn retry_pending(
-    http: &LikesHttp,
+    http: &YandexClient,
     pool: &SqlitePool,
     uid: i64,
 ) -> Result<RetrySummary, LikesError> {
@@ -378,7 +232,7 @@ pub async fn retry_pending(
 
         let path = format!("/users/{uid}/likes/tracks/{}", action.endpoint_segment());
         let body = format!("track-ids={track_id}:{album_id}");
-        match http.post_form(&path, &body).await {
+        match http.post_form(&path, body).await {
             Ok(()) => {
                 sqlx::query("DELETE FROM pending_likes WHERE id = ?")
                     .bind(id)

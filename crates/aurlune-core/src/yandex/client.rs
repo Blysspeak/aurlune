@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Response, StatusCode};
 use serde::de::DeserializeOwned;
 use tokio::time::sleep;
@@ -153,6 +153,30 @@ impl YandexClient {
             .json::<T>()
             .await
             .map_err(|source| ClientError::Decode { url, source })
+    }
+
+    /// `POST path` with a form-urlencoded `body`, retrying per the same
+    /// policy as [`Self::get_json`]. `yandex::likes`'s `like`/`unlike`
+    /// calls use this for research.md R1's `track-ids=id:albumId` shape;
+    /// unlike `get_json` there is no response body to decode, only the
+    /// status matters. (Added folding `yandex::likes`'s previously
+    /// private HTTP client onto this one -- see that module's doc.)
+    pub async fn post_form(&self, path: &str, body: String) -> Result<(), ClientError> {
+        let url = self.url(path);
+        let response = self
+            .send_with_retry(&url, || {
+                self.http
+                    .post(&url)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(body.clone())
+            })
+            .await?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ClientError::Status { url, status });
+        }
+        Ok(())
     }
 
     /// Run `build` (constructing a fresh request each attempt, since a

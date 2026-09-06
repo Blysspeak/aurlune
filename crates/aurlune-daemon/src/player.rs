@@ -5,18 +5,20 @@
 //! Scope decisions, spelled out so a later task does not have to
 //! re-derive them:
 //!
-//! - **No `Desktop` here.** [`crate::mpris::Desktop`] exists so *something*
-//!   can push `PropertiesChanged`/`Seeked`, but wiring a live
-//!   `DbusDesktop` would need a fully-constructed [`Player`] first (it
-//!   wraps a `PlayerControl`), while [`Player`] pushing updates through a
-//!   `Desktop` would need that `Desktop` first -- a straight circular
-//!   dependency. This task's own line only asks for "implement
-//!   `PlayerControl`" (inbound, mpris → player) and "feed notify.rs on
-//!   track change" (outbound notifications only); pushing mpris property
-//!   updates is left for whichever task wires `main.rs`/`control.rs`
-//!   together, where both a `Player` and a `Desktop` already coexist and
-//!   the cycle is trivially broken (dispatch calls the player, then the
-//!   desktop, never the other way around).
+//! - **`Desktop` (FIX-MPRIS).** [`Player`] holds one behind
+//!   `Mutex<Box<dyn Desktop>>`, defaulting to [`crate::mpris::NoopDesktop`]
+//!   from [`Player::start`] -- every existing call site of `start` (all of
+//!   them predate this field) keeps compiling untouched. [`Self::set_desktop`]
+//!   swaps in a live [`crate::mpris::DbusDesktop`] once one exists. The
+//!   circular dependency this bullet used to describe (`Player` needs a
+//!   `Desktop` first vs. `DbusDesktop` needing a `PlayerControl` -- i.e.
+//!   this same `Player` -- first) is broken by `impl PlayerControl for
+//!   Arc<Player>` below: `main.rs` builds the `Arc<Player>` from `start`
+//!   (holding a `NoopDesktop`), clones it into `DbusDesktop::connect`, then
+//!   calls `set_desktop` on the original with the result. Every state
+//!   transition that changes the current track or `PlaybackStatus` pushes
+//!   `PropertiesChanged`; every completed seek pushes `Seeked` -- both
+//!   best-effort, same philosophy as [`Self::push_track_notification`].
 //! - **`journal.rs` has no `stopped` outcome writer on purpose** (see its
 //!   own module doc), so [`Player::stop`] leaves the currently open
 //!   `play_events` row exactly as it is instead of inventing a write path
@@ -63,7 +65,7 @@ use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
-use mpris_server::PlaybackStatus;
+use mpris_server::{PlaybackStatus, Property};
 use serde_json::json;
 use sqlx::{Row, SqlitePool};
 use thiserror::Error;
@@ -76,7 +78,9 @@ use aurlune_core::catalogue::settings::{self, SettingsError};
 use aurlune_core::catalogue::tracks::{self, PoolFilter, TrackRow, TracksError};
 use aurlune_core::protocol::{LangClass, Track};
 
-use crate::mpris::{PlayerControl, PlayerSnapshot};
+use crate::mpris::{
+    Desktop, NoopDesktop, PlayerControl, PlayerSnapshot, metadata_for_track, no_track_metadata,
+};
 use crate::mpv::{EndFileReason, LoadMode, Mpv, MpvError, MpvEvent};
 use crate::notify::{Notifier, TrackNotification};
 
@@ -143,6 +147,10 @@ pub struct Player {
     pool: SqlitePool,
     mpv: Mpv,
     notifier: Mutex<Box<dyn Notifier>>,
+    /// See the module doc's "Desktop (FIX-MPRIS)" note: starts as
+    /// `NoopDesktop`, swapped for a live `DbusDesktop` by
+    /// [`Self::set_desktop`].
+    desktop: Mutex<Box<dyn Desktop>>,
     inner: Mutex<PlayerInner>,
     /// See the module doc's "fire-and-forget" note: lets a `&self`
     /// `PlayerControl` method reach an owned `Arc<Player>` to spawn work
@@ -175,6 +183,7 @@ impl Player {
             pool,
             mpv,
             notifier: Mutex::new(notifier),
+            desktop: Mutex::new(Box::new(NoopDesktop)),
             inner: Mutex::new(PlayerInner {
                 status,
                 current,
@@ -230,6 +239,16 @@ impl Player {
         })
     }
 
+    /// Swaps in a live desktop push target (FIX-MPRIS). Called once from
+    /// `main.rs`, after a [`crate::mpris::DbusDesktop`] wrapping this same
+    /// `Player` (via `Arc<Player>`'s `PlayerControl` impl below) has been
+    /// registered on the session bus -- see the module doc's "Desktop"
+    /// note for why this is a post-construction setter rather than a
+    /// [`Self::start`] parameter.
+    pub async fn set_desktop(&self, desktop: Box<dyn Desktop>) {
+        *self.desktop.lock().await = desktop;
+    }
+
     /// `play {track_id?}`: no id resumes (or reloads a restored-but-never-
     /// loaded track), or starts shuffle if stopped; an explicit id always
     /// switches to that track, bypassing the shuffle filter entirely (it
@@ -245,6 +264,7 @@ impl Player {
                     inner.status = PlaybackStatus::Playing;
                     inner.started_by = source.to_string();
                     self.persist(&inner).await?;
+                    self.push_status_changed(PlaybackStatus::Playing).await;
                     return Ok(());
                 }
                 _ => {}
@@ -287,6 +307,7 @@ impl Player {
         self.mpv.set_pause(true).await?;
         inner.status = PlaybackStatus::Paused;
         self.persist(&inner).await?;
+        self.push_status_changed(PlaybackStatus::Paused).await;
         Ok(())
     }
 
@@ -311,6 +332,7 @@ impl Player {
         inner.loaded_in_mpv = false;
         inner.position_ms = 0;
         self.persist(&inner).await?;
+        self.push_track_changed(PlaybackStatus::Stopped, None).await;
         Ok(())
     }
 
@@ -354,6 +376,7 @@ impl Player {
         self.mpv.seek(offset_ms as f64 / 1000.0, "relative").await?;
         inner.position_ms = (inner.position_ms + offset_ms).max(0);
         self.persist(&inner).await?;
+        self.push_seeked(inner.position_ms).await;
         Ok(())
     }
 
@@ -371,6 +394,7 @@ impl Player {
             .await?;
         inner.position_ms = position_ms.max(0);
         self.persist(&inner).await?;
+        self.push_seeked(inner.position_ms).await;
         Ok(())
     }
 
@@ -452,6 +476,7 @@ impl Player {
                 inner.loaded_in_mpv = false;
                 inner.position_ms = 0;
                 self.persist(inner).await?;
+                self.push_track_changed(PlaybackStatus::Stopped, None).await;
                 Ok(())
             }
         }
@@ -517,6 +542,8 @@ impl Player {
 
         self.persist(inner).await?;
         self.push_track_notification(&track).await;
+        self.push_track_changed(PlaybackStatus::Playing, Some(&track))
+            .await;
 
         Ok(())
     }
@@ -578,8 +605,54 @@ impl Player {
             None,
         );
         let mut notifier = self.notifier.lock().await;
-        if let Err(error) = notifier.notify(&notification) {
+        if let Err(error) = notifier.notify(&notification).await {
             tracing::warn!(%error, "failed to show desktop notification for track change");
+        }
+    }
+
+    /// Pushes MPRIS `PropertiesChanged` for a transition that changes the
+    /// current track (a new one loaded, or the current one cleared on
+    /// `Stopped`) -- always both `Metadata` and `PlaybackStatus` together,
+    /// since in this state machine loading a track always lands on
+    /// `Playing` and clearing one always lands on `Stopped` (FIX-MPRIS).
+    async fn push_track_changed(&self, status: PlaybackStatus, track: Option<&TrackRow>) {
+        let metadata = track
+            .map(|track| metadata_for_track(&track_row_to_protocol(track)))
+            .unwrap_or_else(no_track_metadata);
+        self.push_properties_changed(vec![
+            Property::Metadata(metadata),
+            Property::PlaybackStatus(status),
+        ])
+        .await;
+    }
+
+    /// Pushes MPRIS `PropertiesChanged` for a transition that changes only
+    /// `PlaybackStatus`, the current track staying the same (pause/resume;
+    /// FIX-MPRIS).
+    async fn push_status_changed(&self, status: PlaybackStatus) {
+        self.push_properties_changed(vec![Property::PlaybackStatus(status)])
+            .await;
+    }
+
+    /// Best-effort `PropertiesChanged` emit, shared by
+    /// [`Self::push_track_changed`]/[`Self::push_status_changed`] -- a
+    /// session-bus failure never fails the playback command that triggered
+    /// it, same philosophy as [`Self::push_track_notification`].
+    async fn push_properties_changed(&self, properties: Vec<Property>) {
+        let desktop = self.desktop.lock().await;
+        if let Err(error) = desktop.properties_changed(properties).await {
+            tracing::warn!(%error, "failed to push mpris PropertiesChanged");
+        }
+    }
+
+    /// Pushes MPRIS `Seeked` after a seek completes, absolute or relative
+    /// (FIX-MPRIS). `Position` is deliberately excluded from
+    /// `PropertiesChanged` by the MPRIS spec (see `mpris_server::Property`'s
+    /// own doc comment) -- `Seeked` is the only channel for it.
+    async fn push_seeked(&self, position_ms: i64) {
+        let desktop = self.desktop.lock().await;
+        if let Err(error) = desktop.seeked(position_ms).await {
+            tracing::warn!(%error, "failed to push mpris Seeked");
         }
     }
 }
@@ -664,6 +737,62 @@ impl PlayerControl for Player {
 
     async fn snapshot(&self) -> PlayerSnapshot {
         Player::snapshot(self).await
+    }
+}
+
+/// Lets [`crate::mpris::DbusDesktop`] hold a shared handle to the very
+/// same [`Player`] instance the rest of the daemon uses (an `Arc` clone),
+/// rather than a second, disconnected one -- `DbusDesktop::connect` needs
+/// to own its `P: PlayerControl` outright (moved into `mpris_server::Server`),
+/// and `Arc<Player>` is the cheap-to-clone, shared-ownership handle
+/// `main.rs` already gets back from [`Player::start`] (FIX-MPRIS).
+///
+/// Every method forwards through the fully-qualified `<Player as
+/// PlayerControl>` path via `self.as_ref()`, not a plain `self.play()`:
+/// `Player` also has an inherent method of the same name with a different
+/// signature (`play(&self, track_id: Option<i64>, source: &str)`), and
+/// inherent methods win name resolution over trait methods, so a bare
+/// `self.play()` here would resolve to that one and fail to typecheck
+/// against zero arguments.
+impl PlayerControl for Arc<Player> {
+    async fn play(&self) {
+        <Player as PlayerControl>::play(self.as_ref()).await;
+    }
+
+    async fn pause(&self) {
+        <Player as PlayerControl>::pause(self.as_ref()).await;
+    }
+
+    async fn play_pause(&self) {
+        <Player as PlayerControl>::play_pause(self.as_ref()).await;
+    }
+
+    async fn stop(&self) {
+        <Player as PlayerControl>::stop(self.as_ref()).await;
+    }
+
+    async fn next(&self) {
+        <Player as PlayerControl>::next(self.as_ref()).await;
+    }
+
+    async fn previous(&self) {
+        <Player as PlayerControl>::previous(self.as_ref()).await;
+    }
+
+    async fn seek_by(&self, offset_ms: i64) {
+        <Player as PlayerControl>::seek_by(self.as_ref(), offset_ms).await;
+    }
+
+    async fn set_position(&self, track_id: i64, position_ms: i64) {
+        <Player as PlayerControl>::set_position(self.as_ref(), track_id, position_ms).await;
+    }
+
+    async fn set_volume(&self, volume: u8) {
+        <Player as PlayerControl>::set_volume(self.as_ref(), volume).await;
+    }
+
+    async fn snapshot(&self) -> PlayerSnapshot {
+        <Player as PlayerControl>::snapshot(self.as_ref()).await
     }
 }
 
