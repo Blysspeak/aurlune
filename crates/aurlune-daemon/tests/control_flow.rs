@@ -23,8 +23,8 @@ use std::time::Duration;
 use aurlune_core::catalogue::{db, settings};
 use aurlune_core::client::{ClientKind, ConnectOptions, connect};
 use aurlune_core::protocol::{
-    Command, ErrorCode, EventKind, PlayArgs, QueueAddArgs, QueueRemoveArgs, Response, SeekArgs,
-    VolumeArgs,
+    Command, ErrorCode, EventKind, LikeArgs, PlayArgs, QueueAddArgs, QueueRemoveArgs, Response,
+    SearchArgs, SeekArgs, VolumeArgs,
 };
 use aurlune_core::sync::runner::SyncRunner;
 use aurlune_core::yandex::client::YandexClient;
@@ -34,10 +34,10 @@ use aurluned::notify::NoopNotifier;
 use aurluned::player::Player;
 use futures::StreamExt;
 use serde_json::{Value, json};
-use sqlx::SqlitePool;
+use sqlx::{Row, SqlitePool};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Polls `connect` with autostart disabled (this test starts `aurluned`
@@ -148,8 +148,8 @@ impl FakeSession {
 
 /// Everything one test needs alive for the whole run: the guards/tempdirs
 /// nothing else holds a reference to, plus the pieces tests actually touch
-/// (`socket_path`, `pool`). Dropping this tears the daemon task down along
-/// with its runtime dir.
+/// (`socket_path`, `pool`, `yandex_server`). Dropping this tears the daemon
+/// task down along with its runtime dir.
 struct TestDaemon {
     _mpv_bin_guard: MpvBinGuard,
     _runtime_dir: tempfile::TempDir,
@@ -158,15 +158,30 @@ struct TestDaemon {
     _covers_dir: tempfile::TempDir,
     socket_path: PathBuf,
     pool: SqlitePool,
+    /// The local server standing in for the real Yandex Music API --
+    /// `sync_runner` and the daemon's own `search.yandex`/`like`/`unlike`
+    /// handling (T034) are both built against its URI. Kept alive here
+    /// (a bare `MockServer::start().await` with nothing mounted yet) so
+    /// tests that need Yandex behaviour can `Mock::given(...).mount(&daemon.yandex_server)`
+    /// after `start()` returns, each test choosing exactly the endpoints
+    /// it needs -- T020's original sync test mounted a blanket
+    /// `/account/status` 404 unconditionally here, which left no way for
+    /// a later test to mount a *successful* `/account/status` without a
+    /// second, permanently-losing mock (wiremock's own tie-break keeps
+    /// whichever equal-priority mock was mounted first when several
+    /// match the same request).
+    yandex_server: MockServer,
     daemon: tokio::task::JoinHandle<()>,
 }
 
 impl TestDaemon {
     /// Starts `aurluned::serve` in-process with a real `Player` over a fake
     /// mpv IPC socket, and returns once that socket is bound. `sync_runner`
-    /// points at a local `wiremock` 404 (this file's tests do not exercise
-    /// sync) so `SyncRunner::new` has something to hold, same as T020's
-    /// existing test. Returns the accepted [`FakeSession`] too: `Mpv::spawn`
+    /// points at `yandex_server`, a bare local `wiremock` server with
+    /// nothing mounted (an unmatched request 404s by wiremock's own
+    /// default, which is all T020's original sync test needed -- see
+    /// `yandex_server`'s own doc for why nothing is pre-mounted here
+    /// anymore). Returns the accepted [`FakeSession`] too: `Mpv::spawn`
     /// only ever opens one connection for as long as nothing disconnects,
     /// so every test that drives playback reuses this one session across
     /// every command it issues.
@@ -189,11 +204,6 @@ impl TestDaemon {
         let covers_dir = tempfile::tempdir().expect("temp covers dir");
 
         let yandex_server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/account/status"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&yandex_server)
-            .await;
         let yandex = YandexClient::with_base_url("test-token", yandex_server.uri())
             .expect("build YandexClient against the local mock server");
         let sync_runner = Arc::new(
@@ -236,6 +246,7 @@ impl TestDaemon {
             _covers_dir: covers_dir,
             socket_path,
             pool,
+            yandex_server,
             daemon,
         };
         (test_daemon, mpv_session)
@@ -284,6 +295,35 @@ async fn insert_track_without_file(pool: &SqlitePool, id: i64, title: &str) {
     .expect("insert fileless track fixture");
 }
 
+/// A catalogued track with an explicit `album_id`/`liked`/`source` --
+/// `like`/`unlike`'s tests (T034) need to control all three: the album
+/// pairing is what goes out over the wire to Yandex (`track-ids=id:album`),
+/// `liked` is the local flag under test, and `source` proves the
+/// `claude`-protected `unlike` refusal (data-model.md invariant), none of
+/// which `insert_playable_track`'s fixed shape lets a caller pick.
+async fn insert_track_with_album(
+    pool: &SqlitePool,
+    id: i64,
+    album_id: i64,
+    title: &str,
+    liked: bool,
+    source: &str,
+) {
+    sqlx::query(
+        "INSERT INTO tracks (id, album_id, title, artists, lang_class, source, added_at, \
+         liked, duration_ms) \
+         VALUES (?, ?, ?, '[]', 'other', ?, '2026-01-01T00:00:00Z', ?, 200000)",
+    )
+    .bind(id)
+    .bind(album_id)
+    .bind(title)
+    .bind(source)
+    .bind(liked)
+    .execute(pool)
+    .await
+    .expect("insert track-with-album fixture");
+}
+
 /// Sends `command` on `client` while concurrently answering the one mpv
 /// IPC call it is expected to trigger (`loadfile`/`set_property pause`/
 /// `seek`/`set_property volume`) with a bare success. `tokio::join!`, not
@@ -328,6 +368,15 @@ fn state_data(response: &Response) -> &Value {
 #[tokio::test]
 async fn ping_sync_run_sync_status_and_subscribe_round_trip_in_process() {
     let (daemon, _mpv_session) = TestDaemon::start().await;
+    // This test does not exercise a successful sync -- `sync.run` below is
+    // expected to fail on this mocked 404, same as when `start()` mounted
+    // this same response unconditionally (see `yandex_server`'s doc for
+    // why that moved here).
+    Mock::given(method("GET"))
+        .and(path("/account/status"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&daemon.yandex_server)
+        .await;
 
     // ping
     let mut client = daemon.connect().await;
@@ -735,4 +784,263 @@ async fn subscribe_sees_track_state_and_queue_events_from_playback_commands() {
             EventKind::Sync => panic!("did not subscribe to sync events"),
         }
     }
+}
+
+/// T034 proof: `search` (local catalogue, via `catalogue::tracks::search_local`)
+/// and `search.yandex` (remote, via the new `SyncRunner::search` ->
+/// `yandex::search::search_tracks`), each asserted against
+/// contracts/control-protocol.md's `{items: [...]}` shape.
+#[tokio::test]
+async fn search_local_and_search_yandex_round_trip_in_process() {
+    let (daemon, _mpv_session) = TestDaemon::start().await;
+    insert_playable_track(&daemon.pool, 401, "Gruppa Krovi", "kino.m4a").await;
+    insert_playable_track(&daemon.pool, 402, "Some Other Song", "other.m4a").await;
+
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .and(query_param("text", "kaleo"))
+        .and(query_param("type", "track"))
+        .and(query_param("page", "0"))
+        .and(query_param("page-size", "5"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": {
+                "type": "track",
+                "text": "kaleo",
+                "tracks": {
+                    "total": 1,
+                    "perPage": 20,
+                    "results": [{
+                        "id": 999888,
+                        "title": "Way Down We Go",
+                        "artists": [{"id": 1, "name": "KALEO"}],
+                        "albums": [{
+                            "id": 555111,
+                            "title": "A/B",
+                            "genre": "indie",
+                            "year": 2016,
+                        }],
+                        "durationMs": 254000,
+                        "lyricsAvailable": true,
+                    }],
+                },
+            },
+        })))
+        .expect(1)
+        .mount(&daemon.yandex_server)
+        .await;
+
+    let mut client = daemon.connect().await;
+
+    // `search`: only the matching local track comes back.
+    let local_hit = client
+        .request(
+            Command::Search(SearchArgs {
+                text: "Krovi".to_string(),
+                limit: None,
+            }),
+            ClientKind::Cli,
+        )
+        .await
+        .expect("search request");
+    assert!(local_hit.ok, "search response: {local_hit:?}");
+    let items = state_data(&local_hit)["items"]
+        .as_array()
+        .expect("search items array")
+        .clone();
+    assert_eq!(
+        items.len(),
+        1,
+        "expected exactly one local match: {items:?}"
+    );
+    assert_eq!(items[0]["id"], json!(401));
+    assert_eq!(items[0]["title"], json!("Gruppa Krovi"));
+
+    // `search` with no match: still `ok`, an empty `items` (contract's
+    // exit-4-on-empty behaviour is the CLI's job, not the daemon's).
+    let local_miss = client
+        .request(
+            Command::Search(SearchArgs {
+                text: "zzz-nothing-matches-zzz".to_string(),
+                limit: None,
+            }),
+            ClientKind::Cli,
+        )
+        .await
+        .expect("search request");
+    assert!(local_miss.ok, "search response: {local_miss:?}");
+    assert!(
+        state_data(&local_miss)["items"]
+            .as_array()
+            .expect("search items array")
+            .is_empty()
+    );
+
+    // `search.yandex`: the remote `track_remote` shape (`album_id` present,
+    // no `lang`/`liked`/`source`/`file_present`).
+    let remote_hit = client
+        .request(
+            Command::SearchYandex(SearchArgs {
+                text: "kaleo".to_string(),
+                limit: Some(5),
+            }),
+            ClientKind::Cli,
+        )
+        .await
+        .expect("search.yandex request");
+    assert!(remote_hit.ok, "search.yandex response: {remote_hit:?}");
+    let remote_items = state_data(&remote_hit)["items"]
+        .as_array()
+        .expect("search.yandex items array")
+        .clone();
+    assert_eq!(
+        remote_items.len(),
+        1,
+        "expected one remote hit: {remote_items:?}"
+    );
+    assert_eq!(remote_items[0]["id"], json!(999888));
+    assert_eq!(remote_items[0]["album_id"], json!(555111));
+    assert_eq!(remote_items[0]["title"], json!("Way Down We Go"));
+    assert_eq!(remote_items[0]["artists"], json!(["KALEO"]));
+    assert_eq!(remote_items[0]["album"], json!("A/B"));
+}
+
+/// T034 proof: `like`/`unlike`, both the local write and the live Yandex
+/// call, plus FR-017's pending-queue fallback when the live call fails,
+/// and the `not_found`/`bad_args`/`no current track` error paths.
+#[tokio::test]
+async fn like_and_unlike_round_trip_in_process() {
+    let (daemon, _mpv_session) = TestDaemon::start().await;
+    insert_track_with_album(&daemon.pool, 501, 777, "Track To Like", false, "sync").await;
+    insert_track_with_album(&daemon.pool, 502, 888, "Claude Pick", true, "claude").await;
+
+    Mock::given(method("GET"))
+        .and(path("/account/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": { "account": { "uid": 555 } },
+        })))
+        .mount(&daemon.yandex_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/users/555/likes/tracks/add-multiple"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&daemon.yandex_server)
+        .await;
+    // The `unlike` endpoint is left unmocked on purpose: an unmatched
+    // wiremock request 404s by default, which is exactly the "Yandex
+    // rejected the call" half of FR-017's pending-queue fallback this
+    // test wants to exercise for `unlike`, without a second, redundant
+    // explicit-500 mock.
+
+    let mut client = daemon.connect().await;
+
+    // `like` by explicit track_id: local flag flips, remote succeeds.
+    let like_response = client
+        .request(
+            Command::Like(LikeArgs {
+                track_id: Some(501),
+            }),
+            ClientKind::Cli,
+        )
+        .await
+        .expect("like request");
+    assert!(like_response.ok, "like response: {like_response:?}");
+    let like_data = state_data(&like_response);
+    assert_eq!(like_data["track_id"], json!(501));
+    assert_eq!(like_data["liked"], json!(true));
+    assert_eq!(like_data["remote"], json!("ok"));
+
+    let liked_row = sqlx::query("SELECT liked, liked_at FROM tracks WHERE id = 501")
+        .fetch_one(&daemon.pool)
+        .await
+        .expect("read back track 501");
+    let liked: i64 = liked_row.try_get("liked").expect("liked column");
+    let liked_at: Option<String> = liked_row.try_get("liked_at").expect("liked_at column");
+    assert_eq!(liked, 1, "track 501 must be liked locally");
+    assert!(liked_at.is_some(), "liked_at must be set on first like");
+
+    // `unlike` by explicit track_id: local flag flips back, remote call
+    // fails (unmocked -> 404) so the outcome is `pending` and a
+    // `pending_likes` row is queued for the next sync (FR-017).
+    let unlike_response = client
+        .request(
+            Command::Unlike(LikeArgs {
+                track_id: Some(501),
+            }),
+            ClientKind::Cli,
+        )
+        .await
+        .expect("unlike request");
+    assert!(unlike_response.ok, "unlike response: {unlike_response:?}");
+    let unlike_data = state_data(&unlike_response);
+    assert_eq!(unlike_data["track_id"], json!(501));
+    assert_eq!(unlike_data["liked"], json!(false));
+    assert_eq!(unlike_data["remote"], json!("pending"));
+
+    let unliked_row = sqlx::query("SELECT liked, unliked_at FROM tracks WHERE id = 501")
+        .fetch_one(&daemon.pool)
+        .await
+        .expect("read back track 501 after unlike");
+    let liked_after: i64 = unliked_row.try_get("liked").expect("liked column");
+    let unliked_at: Option<String> = unliked_row
+        .try_get("unliked_at")
+        .expect("unliked_at column");
+    assert_eq!(liked_after, 0, "track 501 must be unliked locally");
+    assert!(unliked_at.is_some(), "unliked_at must be set after unlike");
+
+    let pending_row =
+        sqlx::query("SELECT track_id, album_id, action FROM pending_likes WHERE track_id = 501")
+            .fetch_one(&daemon.pool)
+            .await
+            .expect("pending_likes must have queued the failed unlike");
+    let pending_track_id: i64 = pending_row.try_get("track_id").expect("track_id column");
+    let pending_album_id: i64 = pending_row.try_get("album_id").expect("album_id column");
+    let pending_action: String = pending_row.try_get("action").expect("action column");
+    assert_eq!(pending_track_id, 501);
+    assert_eq!(pending_album_id, 777);
+    assert_eq!(pending_action, "unlike");
+
+    // `unlike` on a `source='claude'` track is refused (data-model.md
+    // invariant), not silently marked unliked.
+    let claude_response = client
+        .request(
+            Command::Unlike(LikeArgs {
+                track_id: Some(502),
+            }),
+            ClientKind::Cli,
+        )
+        .await
+        .expect("unlike request against a claude-sourced track");
+    assert!(
+        !claude_response.ok,
+        "unlike must refuse a claude-sourced track: {claude_response:?}"
+    );
+    assert_eq!(error_code(&claude_response), ErrorCode::BadArgs);
+
+    // `like`/`unlike` against an unknown id.
+    let missing_response = client
+        .request(
+            Command::Like(LikeArgs {
+                track_id: Some(999_999),
+            }),
+            ClientKind::Cli,
+        )
+        .await
+        .expect("like request against an unknown track");
+    assert!(
+        !missing_response.ok,
+        "expected an error: {missing_response:?}"
+    );
+    assert_eq!(error_code(&missing_response), ErrorCode::NotFound);
+
+    // `like` with no `track_id` and nothing playing: no current track to
+    // target.
+    let no_current_response = client
+        .request(Command::Like(LikeArgs { track_id: None }), ClientKind::Cli)
+        .await
+        .expect("like request with no track_id and nothing playing");
+    assert!(
+        !no_current_response.ok,
+        "expected an error: {no_current_response:?}"
+    );
+    assert_eq!(error_code(&no_current_response), ErrorCode::NotFound);
 }

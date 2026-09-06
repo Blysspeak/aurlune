@@ -460,18 +460,20 @@ fn fail_pending(pending: HashMap<i64, oneshot::Sender<Result<Value, MpvError>>>)
 mod tests {
     use super::*;
 
+    // Both cases live in one test, run sequentially: cargo test runs the
+    // tests of a binary on separate threads of the same process, and
+    // `AURLUNE_MPV_BIN` is process-wide state, so a default-case test and
+    // an override-case test racing on two threads can observe each
+    // other's `set_var`/`remove_var` mid-assertion (flaky failure fixed
+    // during phase-6 integration, T033-T036 verify-run).
     #[test]
-    fn mpv_binary_defaults_to_bare_name() {
+    fn mpv_binary_defaults_then_honours_env_override() {
         // Safety: this test only reads/writes `AURLUNE_MPV_BIN`, which no
         // other test in this crate touches (the fake_mpv integration test
         // runs in its own process), so no cross-test race is possible.
         unsafe { std::env::remove_var(MPV_BIN_ENV) };
         assert_eq!(mpv_binary(), PathBuf::from(DEFAULT_MPV_BIN));
-    }
 
-    #[test]
-    fn mpv_binary_honours_env_override() {
-        // Safety: see above.
         unsafe { std::env::set_var(MPV_BIN_ENV, "/opt/mpv/bin/mpv") };
         assert_eq!(mpv_binary(), PathBuf::from("/opt/mpv/bin/mpv"));
         unsafe { std::env::remove_var(MPV_BIN_ENV) };

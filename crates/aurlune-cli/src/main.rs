@@ -4,8 +4,14 @@
 //! involved); T028 adds `play`/`pause`/`toggle`/`stop`/`next`/`prev`/`now`
 //! (`commands::play`, one control-socket command each); T031 adds
 //! `filter on|off` (`commands::filter`) and `lang set|recompute`
-//! (`commands::lang`). Every other row of the contract's table lands with
-//! its own task and extends [`SubCommand`] the same way.
+//! (`commands::lang`); T035 adds `search [--yandex]` (`commands::search`),
+//! `queue [add|rm|clear]` plus the top-level `add` alias
+//! (`commands::queue`), `like`/`unlike` (`commands::like`) and `history`
+//! (`commands::history`); T036 adds `tui` (`tui::run`, the only variant
+//! that is not a thin `commands::` wrapper -- it owns a second,
+//! `subscribe`d control-socket connection alongside the usual one, see
+//! `tui/mod.rs`'s top doc). Every other row of the contract's table lands
+//! with its own task and extends [`SubCommand`] the same way.
 
 mod client;
 mod commands;
@@ -19,6 +25,7 @@ use clap::{Parser, Subcommand};
 use commands::daemon::DaemonCommand;
 use commands::filter::FilterCommand;
 use commands::lang::LangCommand;
+use commands::queue::QueueCommand;
 
 /// Global flags apply to every subcommand (contracts/cli.md: "Global
 /// flags: `--json`, `--socket <path>`").
@@ -76,6 +83,47 @@ enum SubCommand {
         #[command(subcommand)]
         action: LangCommand,
     },
+    /// Search the local catalogue, or Yandex directly with `--yandex`.
+    Search {
+        /// Text to match against title, artist and album.
+        text: String,
+        /// Search Yandex directly instead of the local catalogue.
+        #[arg(long)]
+        yandex: bool,
+        /// Cap the number of results.
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// List, add to, remove from, or clear the queue (bare `lune queue`
+    /// lists).
+    Queue {
+        #[command(subcommand)]
+        action: Option<QueueCommand>,
+    },
+    /// Append tracks to the queue; alias of `lune queue add <ID..>`.
+    Add {
+        /// Track ids to enqueue, in order.
+        #[arg(required = true)]
+        ids: Vec<i64>,
+    },
+    /// Like the current or a given track, locally and in Yandex.
+    Like {
+        /// Track id; omit to like whatever is currently playing.
+        id: Option<i64>,
+    },
+    /// Unlike the current or a given track, locally and in Yandex.
+    Unlike {
+        /// Track id; omit to unlike whatever is currently playing.
+        id: Option<i64>,
+    },
+    /// Show recent play history.
+    History {
+        /// Cap the number of rows shown.
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Full-screen `ratatui` app: now-playing, queue, search.
+    Tui,
 }
 
 #[tokio::main]
@@ -99,5 +147,16 @@ async fn main() -> ExitCode {
         SubCommand::Now => commands::play::now(socket_path, cli.json).await,
         SubCommand::Filter { action } => commands::filter::run(socket_path, cli.json, action).await,
         SubCommand::Lang { action } => commands::lang::run(socket_path, cli.json, action).await,
+        SubCommand::Search {
+            text,
+            yandex,
+            limit,
+        } => commands::search::run(socket_path, cli.json, text, yandex, limit).await,
+        SubCommand::Queue { action } => commands::queue::run(socket_path, cli.json, action).await,
+        SubCommand::Add { ids } => commands::queue::add(socket_path, cli.json, ids).await,
+        SubCommand::Like { id } => commands::like::like(socket_path, cli.json, id).await,
+        SubCommand::Unlike { id } => commands::like::unlike(socket_path, cli.json, id).await,
+        SubCommand::History { limit } => commands::history::run(socket_path, cli.json, limit).await,
+        SubCommand::Tui => tui::run(socket_path).await,
     }
 }

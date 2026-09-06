@@ -1,11 +1,11 @@
 pub mod daemon;
 pub mod filter;
-mod history;
+pub mod history;
 pub mod lang;
-mod like;
+pub mod like;
 mod mcp;
 pub mod play;
-mod queue;
-mod search;
+pub mod queue;
+pub mod search;
 pub mod status;
 pub mod sync;

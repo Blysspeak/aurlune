@@ -16,11 +16,18 @@
 //! the in-memory value `select_next` reads, not just `player_state`'s
 //! column), `lang.override` and `lang.recompute` (both plain calls into
 //! `aurlune-core`'s `catalogue::tracks`/`lang` modules, same shape as the
-//! `queue.*` family's direct-SQL approach). Every other `Command` variant is
-//! wire-valid (protocol.rs already parses it) but this build cannot
-//! service it yet, so dispatch answers those with a single, honest
-//! placeholder error rather than refusing to compile or panicking on an
-//! unmatched arm -- see [`dispatch`]'s doc.
+//! `queue.*` family's direct-SQL approach). T034 adds `search` (onto
+//! `catalogue::tracks::search_local`), `search.yandex` (onto the new
+//! `SyncRunner::search`, itself a thin forward to `yandex::search`) and
+//! `like`/`unlike` (local write direct-SQL against `tracks.liked` /
+//! `catalogue::tracks::mark_unliked`, plus a live `yandex::likes::like`/
+//! `unlike` call built from the new `SyncRunner::account_uid`/
+//! `likes_http` -- both fall back to a queued `pending_likes` row, never a
+//! failed response, per FR-017; see [`like_response`]'s doc). Every other
+//! `Command` variant is wire-valid (protocol.rs already parses it) but
+//! this build cannot service it yet, so dispatch answers those with a
+//! single, honest placeholder error rather than refusing to compile or
+//! panicking on an unmatched arm -- see [`dispatch`]'s doc.
 //!
 //! One daemon per user (research.md R6): [`serve`] takes an exclusive,
 //! non-blocking `flock` on `daemon.lock` before it ever touches the
@@ -51,10 +58,13 @@ use tokio::sync::broadcast;
 use aurlune_core::catalogue::tracks::{self, TrackRow, TracksError};
 use aurlune_core::lang;
 use aurlune_core::protocol::{
-    ClientKind, Command, ErrorCode, ErrorPayload, Event, EventKind, LangOverrideArgs, Request,
-    Response, Track,
+    ClientKind, Command, ErrorCode, ErrorPayload, Event, EventKind, LangOverrideArgs, LikeArgs,
+    Request, Response, SearchArgs, Track,
 };
 use aurlune_core::sync::runner::{SyncOutcome, SyncProgress, SyncRunner, Trigger};
+use aurlune_core::yandex::client::ClientError;
+use aurlune_core::yandex::likes::{self, RemoteOutcome};
+use aurlune_core::yandex::models::FullTrack;
 
 use crate::player::{Player, PlayerError};
 
@@ -402,6 +412,10 @@ async fn dispatch(request: &Request, state: &Arc<AppState>) -> Response {
         }
         Command::LangOverride(args) => lang_override_response(request.id, args, &state.pool).await,
         Command::LangRecompute => lang_recompute_response(request.id, &state.pool).await,
+        Command::Search(args) => search_local_response(request.id, args, &state.pool).await,
+        Command::SearchYandex(args) => search_yandex_response(request.id, args, state).await,
+        Command::Like(args) => like_response(request.id, args, true, state).await,
+        Command::Unlike(args) => like_response(request.id, args, false, state).await,
         _ => not_implemented_response(request.id),
     };
 
@@ -411,10 +425,11 @@ async fn dispatch(request: &Request, state: &Arc<AppState>) -> Response {
     response
 }
 
-/// Every `Command` this build has not wired yet (search/like/download/
-/// facets/profile/history/feedback -- Phase 6/8 per tasks.md; `filter.set`/
-/// `lang.override`/`lang.recompute` landed in T030). The closed `ErrorCode`
-/// set (contracts/control-protocol.md's `Errors:` line) has no dedicated
+/// Every `Command` this build has not wired yet (download/facets/profile/
+/// history/feedback -- Phase 6/8 per tasks.md; `filter.set`/`lang.override`/
+/// `lang.recompute` landed in T030, `search`/`search.yandex`/`like`/
+/// `unlike` in T034). The closed `ErrorCode` set
+/// (contracts/control-protocol.md's `Errors:` line) has no dedicated
 /// "not implemented" code; `bad_args` is
 /// the least-wrong existing one for "this daemon build cannot service this
 /// request", named honestly in the message rather than silently reused as
@@ -742,6 +757,317 @@ fn tracks_error_response(id: u64, context: &str, error: TracksError) -> Response
             free: None,
         },
     )
+}
+
+/// contracts/control-protocol.md's default result count when `search`/
+/// `search.yandex` omit `limit` -- research.md R1's own `/search` example
+/// query (`page-size=20`).
+const DEFAULT_SEARCH_LIMIT: u32 = 20;
+
+/// `search {text, limit?}`: local catalogue only, via
+/// `catalogue::tracks::search_local` (`aurlune-core` already owns this,
+/// see that function's own doc for why it is a Rust-side Unicode-correct
+/// filter rather than a SQL `LIKE`). Answers `{items: [track]}` -- the same
+/// wire `track` shape every other command uses, unlike `search.yandex`
+/// below, since a local result is already a full catalogue row.
+async fn search_local_response(id: u64, args: &SearchArgs, pool: &SqlitePool) -> Response {
+    let limit = args.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
+    match tracks::search_local(pool, &args.text, limit).await {
+        Ok(rows) => {
+            let items: Vec<Value> = rows
+                .iter()
+                .map(|row| json!(track_row_to_track(row)))
+                .collect();
+            Response::ok(id, json!({ "items": items }))
+        }
+        Err(error) => tracks_error_response(id, "search", error),
+    }
+}
+
+/// `search.yandex {text, limit?}`: remote-only, via the new
+/// `SyncRunner::search` (a thin forward to `yandex::search::search_tracks`,
+/// see that module's doc). Answers `{items: [track_remote]}` --
+/// deliberately a *different*, smaller shape than `search`'s `track`
+/// (contracts/control-protocol.md itself distinguishes `track` from
+/// `track_remote`): a remote hit is not yet a catalogue row, so it has no
+/// `lang`/`liked`/`source`/`file_present`/`cover_path` to report, only
+/// `album_id` (contracts/cli.md needs it for the `y:<id>:<album>` short id
+/// `lune search --yandex`/`lune download` build on top of this).
+async fn search_yandex_response(id: u64, args: &SearchArgs, state: &Arc<AppState>) -> Response {
+    let limit = args.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
+    match state.sync_runner.search(&args.text, limit).await {
+        Ok(tracks) => {
+            let items: Vec<Value> = tracks.iter().map(remote_track_to_json).collect();
+            Response::ok(id, json!({ "items": items }))
+        }
+        Err(error) => client_error_response(id, "search.yandex", error),
+    }
+}
+
+/// One `yandex::models::FullTrack` -> one `track_remote` wire object. Only
+/// the first `albums[]` entry is consulted (same convention
+/// `catalogue::tracks::upsert` uses for a batched `/tracks` full track:
+/// research.md R1 never documents a track carrying more than one album
+/// pairing that matters here).
+fn remote_track_to_json(track: &FullTrack) -> Value {
+    let album = track.albums.first();
+    let album_id = album.map(|a| a.id).unwrap_or(0);
+    let explicit = track.content_warning.as_deref() == Some("explicit")
+        || album.is_some_and(|a| a.content_warning.as_deref() == Some("explicit"));
+    json!({
+        "id": track.id,
+        "album_id": album_id,
+        "title": track.title,
+        "artists": track.artists.iter().map(|a| a.name.clone()).collect::<Vec<_>>(),
+        "album": album.and_then(|a| a.title.clone()),
+        "genre": album.and_then(|a| a.genre.clone()),
+        "year": album.and_then(|a| a.year),
+        "duration_ms": track.duration_ms.unwrap_or(0),
+        "explicit": explicit,
+        "has_lyrics": track.lyrics_available.unwrap_or(false),
+    })
+}
+
+/// Maps a [`ClientError`] (the canonical `yandex::client::YandexClient`
+/// failure type -- `SyncRunner::search`'s own error) to
+/// contracts/control-protocol.md's closed `error.code` set: `Transport`
+/// (no response at all) is the one shape that unambiguously means
+/// "offline" per that set's own `offline` code; everything else (a bad
+/// status past the client's own retry ladder, a body that failed to
+/// decode, a client that failed to build) is an internal problem the
+/// closed set has no dedicated code for, so it falls to `daemon_busy` --
+/// the same "least-wrong existing code, honest message" policy
+/// [`player_error_response`]/[`tracks_error_response`]/[`queue_error_response`]
+/// already use. `InvalidToken` maps to `token_invalid` since that is
+/// exactly what the closed set's own code names.
+fn client_error_response(id: u64, context: &str, error: ClientError) -> Response {
+    let code = match &error {
+        ClientError::Transport { .. } => ErrorCode::Offline,
+        ClientError::InvalidToken => ErrorCode::TokenInvalid,
+        ClientError::Status { .. } | ClientError::Decode { .. } | ClientError::Build(_) => {
+            ErrorCode::DaemonBusy
+        }
+    };
+    if matches!(code, ErrorCode::DaemonBusy) {
+        tracing::error!(%error, context, "yandex request failed on an internal error");
+    } else {
+        tracing::warn!(%error, context, "yandex request failed");
+    }
+    Response::err(
+        id,
+        ErrorPayload {
+            code,
+            message: format!("{context}: {error}"),
+            need: None,
+            free: None,
+        },
+    )
+}
+
+/// Failure performing a `like`/`unlike` command, distinct from
+/// [`QueueError`]/[`TracksError`] mapping alone: `NoCurrentTrack` is this
+/// command's own concept (contracts/control-protocol.md: "no `track_id`
+/// targets the current track"), not something `catalogue::tracks` could
+/// ever report.
+#[derive(Debug, Error)]
+enum LikeCommandError {
+    #[error("no track_id given and nothing is currently playing")]
+    NoCurrentTrack,
+    #[error("catalogue error: {0}")]
+    Tracks(#[from] TracksError),
+    #[error("catalogue storage error: {0}")]
+    Storage(#[from] sqlx::Error),
+}
+
+fn like_error_response(id: u64, error: LikeCommandError) -> Response {
+    let code = match &error {
+        LikeCommandError::NoCurrentTrack => ErrorCode::NotFound,
+        LikeCommandError::Tracks(TracksError::NotFound(_)) => ErrorCode::NotFound,
+        LikeCommandError::Tracks(TracksError::ClaudeSourceProtected(_)) => ErrorCode::BadArgs,
+        LikeCommandError::Tracks(_) | LikeCommandError::Storage(_) => ErrorCode::DaemonBusy,
+    };
+    if matches!(code, ErrorCode::DaemonBusy) {
+        tracing::error!(%error, "like/unlike command failed on an internal error");
+    } else {
+        tracing::warn!(%error, "like/unlike command rejected");
+    }
+    Response::err(
+        id,
+        ErrorPayload {
+            code,
+            message: error.to_string(),
+            need: None,
+            free: None,
+        },
+    )
+}
+
+/// `like`/`unlike {track_id?}` -> `{track_id, liked, remote: "ok" or
+/// "pending"}` (contracts/control-protocol.md). `want_liked` picks the
+/// direction (`true` for `like`, `false` for `unlike`); both share every
+/// other step: resolve the target track (explicit `track_id`, or the
+/// current track from [`Player::snapshot`] when omitted), write the local
+/// `liked` flag unconditionally, then attempt the live Yandex call and
+/// report whichever `remote` outcome it produced.
+///
+/// FR-017 ("failure to reach Yandex MUST keep the local like and report
+/// the pending remote update") applies all the way down: [`set_local_liked`]
+/// always succeeds before any network is attempted, and every network
+/// failure this function can hit -- resolving the account uid, or the
+/// live `yandex::likes::like`/`unlike` call itself -- degrades to
+/// `remote: "pending"` (queued in `pending_likes` for the next sync to
+/// retry) rather than turning the whole command into an error response.
+/// Only a *local* failure (no such track, a claude-protected unlike, a
+/// storage error) is ever reported as one.
+async fn like_response(
+    id: u64,
+    args: &LikeArgs,
+    want_liked: bool,
+    state: &Arc<AppState>,
+) -> Response {
+    let track_id = match args.track_id {
+        Some(track_id) => track_id,
+        None => match state.player.snapshot().await.track {
+            Some(track) => track.id,
+            None => return like_error_response(id, LikeCommandError::NoCurrentTrack),
+        },
+    };
+
+    let track = match tracks::by_id(&state.pool, track_id).await {
+        Ok(Some(track)) => track,
+        Ok(None) => {
+            return like_error_response(
+                id,
+                LikeCommandError::Tracks(TracksError::NotFound(track_id)),
+            );
+        }
+        Err(error) => return like_error_response(id, LikeCommandError::Tracks(error)),
+    };
+
+    if let Err(error) = set_local_liked(&state.pool, track.id, want_liked).await {
+        return like_error_response(id, error);
+    }
+
+    let remote = remote_like_outcome(state, track.id, track.album_id, want_liked).await;
+
+    Response::ok(
+        id,
+        json!({
+            "track_id": track_id,
+            "liked": want_liked,
+            "remote": remote_outcome_label(remote),
+        }),
+    )
+}
+
+/// The local half of [`like_response`]. `unlike` reuses
+/// `catalogue::tracks::mark_unliked` verbatim (including its
+/// `ClaudeSourceProtected` refusal -- data-model.md's "`source='claude'`
+/// tracks are never touched by unlike-marking" invariant applies here too,
+/// not just during sync). `like` has no equivalent catalogue function yet,
+/// so this writes `tracks.liked`/`liked_at`/`unliked_at` directly, the same
+/// direct-SQL approach this file already uses for `queue`/`player_state`/
+/// `sync_runs`; `liked_at = COALESCE(liked_at, ?)` matches data-model.md's
+/// "liked_at: first seen liked" wording -- a re-like after an unlike keeps
+/// the original timestamp rather than overwriting it.
+async fn set_local_liked(
+    pool: &SqlitePool,
+    track_id: i64,
+    want_liked: bool,
+) -> Result<(), LikeCommandError> {
+    if want_liked {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE tracks SET liked = 1, liked_at = COALESCE(liked_at, ?), unliked_at = NULL \
+             WHERE id = ?",
+        )
+        .bind(now)
+        .bind(track_id)
+        .execute(pool)
+        .await
+        .map_err(LikeCommandError::Storage)?;
+        Ok(())
+    } else {
+        tracks::mark_unliked(pool, track_id, Utc::now())
+            .await
+            .map_err(LikeCommandError::Tracks)
+    }
+}
+
+/// The remote half of [`like_response`]: never returns an error to its
+/// caller (see that function's doc on why) -- every failure degrades to
+/// [`RemoteOutcome::Pending`], either by falling through into
+/// `yandex::likes::like`/`unlike`'s own pending-queue write (when the
+/// account uid resolved but the live call itself failed) or, one step
+/// earlier, this function's own [`enqueue_pending_like`] (when even
+/// resolving the account uid failed, so `yandex::likes::like`/`unlike`
+/// cannot be called at all).
+async fn remote_like_outcome(
+    state: &Arc<AppState>,
+    track_id: i64,
+    album_id: i64,
+    want_liked: bool,
+) -> RemoteOutcome {
+    let uid = match state.sync_runner.account_uid().await {
+        Ok(uid) => uid,
+        Err(error) => {
+            tracing::warn!(%error, track_id, "like/unlike: could not resolve the account uid, queuing pending_likes");
+            return enqueue_pending_like(&state.pool, track_id, album_id, want_liked).await;
+        }
+    };
+
+    let http = state.sync_runner.likes_http();
+    let result = if want_liked {
+        likes::like(&http, &state.pool, uid, track_id, album_id).await
+    } else {
+        likes::unlike(&http, &state.pool, uid, track_id, album_id).await
+    };
+
+    match result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            tracing::error!(%error, track_id, "like/unlike: pending_likes queue write failed");
+            RemoteOutcome::Pending
+        }
+    }
+}
+
+/// Queues one `pending_likes` row directly (mirrors
+/// `yandex::likes`'s own private `enqueue_pending` -- not `pub`, and this
+/// task's file list does not extend `likes.rs`, see that module's doc on
+/// the pending-queue schema). Only reached from [`remote_like_outcome`]
+/// when the account uid itself could not be resolved, one step earlier
+/// than where `yandex::likes::like`/`unlike` would have queued the same
+/// row for the same reason.
+async fn enqueue_pending_like(
+    pool: &SqlitePool,
+    track_id: i64,
+    album_id: i64,
+    want_liked: bool,
+) -> RemoteOutcome {
+    let action = if want_liked { "like" } else { "unlike" };
+    let result = sqlx::query(
+        "INSERT INTO pending_likes (track_id, album_id, action, created_at, attempts) \
+         VALUES (?, ?, ?, ?, 0)",
+    )
+    .bind(track_id)
+    .bind(album_id)
+    .bind(action)
+    .bind(Utc::now().to_rfc3339())
+    .execute(pool)
+    .await;
+
+    if let Err(error) = result {
+        tracing::error!(%error, track_id, "like/unlike: failed to queue a pending_likes row");
+    }
+    RemoteOutcome::Pending
+}
+
+fn remote_outcome_label(outcome: RemoteOutcome) -> &'static str {
+    match outcome {
+        RemoteOutcome::Ok => "ok",
+        RemoteOutcome::Pending => "pending",
+    }
 }
 
 /// Failure performing a `queue.*` command. `aurlune-core` has no queue

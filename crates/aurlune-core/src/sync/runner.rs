@@ -52,9 +52,11 @@ use crate::sync::downloader::{DownloadItem, DownloadOutcome, Downloader, Downloa
 use crate::sync::planner;
 use crate::yandex::client::{ClientError, YandexClient};
 use crate::yandex::download::{DownloadInfo, DownloadTicket, Quality, pick_quality};
+use crate::yandex::likes::{self, LikesHttp};
 use crate::yandex::models::{
-    AccountStatusResponse, DownloadInfoResponse, LikesResponse, ShortTrack,
+    AccountStatusResponse, DownloadInfoResponse, FullTrack, LikesResponse, ShortTrack,
 };
+use crate::yandex::search;
 
 /// Yandex batches full-track metadata lookups at most this many ids per
 /// call (research.md R1/R12; matches `yandex::likes::tracks_full`'s own
@@ -263,6 +265,37 @@ impl SyncRunner {
         self
     }
 
+    /// `GET /account/status` -> uid, fetched fresh. T034's control-socket
+    /// `like`/`unlike` need one outside of a sync pass (where
+    /// [`Self::fetch_liked`] already produced one for free); this is the
+    /// same single call, exposed for that caller rather than duplicated.
+    pub async fn account_uid(&self) -> Result<i64, ClientError> {
+        let account: AccountStatusResponse = self.yandex.get_json("/account/status", &[]).await?;
+        Ok(account.result.account.uid)
+    }
+
+    /// A [`LikesHttp`] built from the same base URL/token as `self.yandex`
+    /// -- the exact same construction [`Self::retry_pending_likes`] already
+    /// uses (see its own doc for why `yandex::likes` still needs its own
+    /// client type rather than `YandexClient` itself). Exposed so T034's
+    /// control-socket `like`/`unlike` can call `yandex::likes::like`/
+    /// `unlike` directly against the daemon's own configured API, without
+    /// `aurlune-daemon` needing to know a token or a base URL at all.
+    pub fn likes_http(&self) -> LikesHttp {
+        LikesHttp::new(self.yandex.url(""), self.token.clone())
+    }
+
+    /// `GET /search?text=&type=track&page=0&page-size=<limit>`
+    /// (research.md R1), delegated to [`crate::yandex::search::search_tracks`]
+    /// -- the actual query-building/decoding lives there, this is a thin
+    /// forward so T034's control-socket `search.yandex` can reach it
+    /// through the same `SyncRunner` it already holds for everything else
+    /// that talks to Yandex, the same shape as [`Self::account_uid`] and
+    /// [`Self::likes_http`] above.
+    pub async fn search(&self, text: &str, limit: u32) -> Result<Vec<FullTrack>, ClientError> {
+        search::search_tracks(&self.yandex, text, limit).await
+    }
+
     /// Runs one full sync pass and records it as a `sync_runs` row. See
     /// the module doc for the two-write bookkeeping and the error
     /// handling policy.
@@ -271,8 +304,8 @@ impl SyncRunner {
         let _ = self.progress.send(SyncProgress::Started { trigger });
         let run_id = self.insert_started_row(trigger, started_at).await?;
 
-        let liked = match self.fetch_liked().await {
-            Ok(liked) => liked,
+        let (uid, liked) = match self.fetch_liked().await {
+            Ok(result) => result,
             Err(error) => {
                 let outcome = if is_offline(&error) {
                     SyncOutcome::SkippedOffline
@@ -284,6 +317,12 @@ impl SyncRunner {
                     .await;
             }
         };
+
+        // The likes fetch above only just proved the machine is online, so
+        // this is the right moment to drain any like/unlike calls a
+        // previous offline run had to queue (spec FR-017). Best-effort:
+        // never turns a sync run itself into a failure.
+        self.retry_pending_likes(uid).await;
 
         let catalogue = tracks::all(&self.pool).await.map_err(RunnerError::Tracks)?;
         let plan = planner::plan(&liked, &catalogue);
@@ -452,13 +491,44 @@ impl SyncRunner {
     }
 
     /// `GET /account/status` then `GET /users/{uid}/likes/tracks`, per
-    /// research.md R1.
-    async fn fetch_liked(&self) -> Result<Vec<ShortTrack>, ClientError> {
+    /// research.md R1. Returns the uid alongside the likes list since
+    /// [`Self::retry_pending_likes`] needs it too, and this is the one
+    /// call in a run that already pays for fetching it.
+    async fn fetch_liked(&self) -> Result<(i64, Vec<ShortTrack>), ClientError> {
         let account: AccountStatusResponse = self.yandex.get_json("/account/status", &[]).await?;
         let uid = account.result.account.uid;
         let likes_path = format!("/users/{uid}/likes/tracks");
         let likes: LikesResponse = self.yandex.get_json(&likes_path, &[]).await?;
-        Ok(likes.result.library.tracks)
+        Ok((uid, likes.result.library.tracks))
+    }
+
+    /// Drains `pending_likes` against the live API (spec FR-017: "retried
+    /// on the next sync when offline"). Built from the same token/base URL
+    /// as `self.yandex` via [`YandexClient::url`], since `yandex::likes`
+    /// still carries its own self-contained `LikesHttp` rather than
+    /// `YandexClient` itself (see that module's doc for why, and the
+    /// integrator note on folding it later).
+    ///
+    /// Best-effort and infallible from the caller's point of view: a
+    /// `pending_likes` row that still cannot reach Yandex just stays
+    /// queued for the run after this one, and any storage error here is
+    /// logged rather than turned into a run failure — a stuck retry queue
+    /// must never block the rest of a sync.
+    async fn retry_pending_likes(&self, uid: i64) {
+        let http = LikesHttp::new(self.yandex.url(""), self.token.clone());
+        match likes::retry_pending(&http, &self.pool, uid).await {
+            Ok(summary) if summary.retried > 0 || summary.still_pending > 0 => {
+                tracing::info!(
+                    retried = summary.retried,
+                    still_pending = summary.still_pending,
+                    "drained pending_likes during sync"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "pending_likes retry failed during sync");
+            }
+        }
     }
 
     /// `GET /tracks?track-ids=id:albumId,...`, batched by

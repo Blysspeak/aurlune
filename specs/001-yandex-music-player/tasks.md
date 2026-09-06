@@ -101,10 +101,10 @@
 
 **Independent Test**: quickstart `lune search kaleo` → `lune add <ID>` → `lune queue` → `lune like` → `lune tui`
 
-- [ ] T033 [P] [US4] Implement `crates/aurlune-core/src/yandex/likes.rs::like/unlike` (`POST /users/{uid}/likes/tracks/add-multiple`, `.../remove`, form `track-ids=id:album`), verified live first (`live_smoke.rs` extended, `--ignored`), with a pending-queue table migration `0002_pending_likes.sql` retried on next sync when offline (FR-017); proof: wiremock tests for success and offline→pending, and the live smoke on the owner's machine
-- [ ] T034 [US4] Add `search`, `search.yandex`, `like`, `unlike` to `crates/aurlune-daemon/src/control.rs`; proof: extend `tests/control_flow.rs`
-- [ ] T035 [P] [US4] Implement `commands/search.rs`, `commands/queue.rs` (list/add/rm/clear, `add` alias), `commands/like.rs`, `commands/history.rs` in `crates/aurlune-cli/src/commands/` with short ids and exit code 4; proof: `tests/cli_library.rs`
-- [ ] T036 [US4] Implement `crates/aurlune-cli/src/tui/` (ratatui app: now-playing pane, queue pane, search box; keys space/n/p/l/enter/q; live via `subscribe`); proof: `tests/tui_render.rs` renders one frame with `ratatui::backend::TestBackend` from a fake state and asserts the three panes and the playing title
+- [X] T033 [P] [US4] Implement `crates/aurlune-core/src/yandex/likes.rs::like/unlike` (`POST /users/{uid}/likes/tracks/add-multiple`, `.../remove`, form `track-ids=id:album`), verified live first (`live_smoke.rs` extended, `--ignored`), with a pending-queue table migration `0002_pending_likes.sql` retried on next sync when offline (FR-017); proof: wiremock tests for success and offline→pending, and the live smoke on the owner's machine
+- [X] T034 [US4] Add `search`, `search.yandex`, `like`, `unlike` to `crates/aurlune-daemon/src/control.rs`; proof: extend `tests/control_flow.rs`
+- [X] T035 [P] [US4] Implement `commands/search.rs`, `commands/queue.rs` (list/add/rm/clear, `add` alias), `commands/like.rs`, `commands/history.rs` in `crates/aurlune-cli/src/commands/` with short ids and exit code 4; proof: `tests/cli_library.rs`
+- [X] T036 [US4] Implement `crates/aurlune-cli/src/tui/` (ratatui app: now-playing pane, queue pane, search box; keys space/n/p/l/enter/q; live via `subscribe`); proof: `tests/tui_render.rs` renders one frame with `ratatui::backend::TestBackend` from a fake state and asserts the three panes and the playing title
 
 ---
 
