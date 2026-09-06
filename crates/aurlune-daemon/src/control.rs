@@ -475,7 +475,10 @@ fn not_implemented_response(id: u64) -> Response {
 }
 
 /// `status`: `{daemon, mpv, filter, disk: {used, budget}, last_sync, token_ok}`.
-/// `mpv` is unconditionally `false` -- T020 has no mpv at all yet (T023).
+/// `mpv` reflects the supervised IPC session's live connection state
+/// ([`Player::mpv_connected`]): `true` while a session is up, `false` in
+/// the (normally brief) window between a lost session and the
+/// supervisor's next respawn.
 async fn status_response(id: u64, state: &Arc<AppState>) -> Response {
     let filter_non_russian = player_filter_non_russian(&state.pool)
         .await
@@ -505,7 +508,7 @@ async fn status_response(id: u64, state: &Arc<AppState>) -> Response {
         id,
         json!({
             "daemon": true,
-            "mpv": false,
+            "mpv": state.player.mpv_connected(),
             "filter": filter_non_russian,
             "disk": { "used": used_bytes, "budget": budget_bytes },
             "last_sync": last_sync,

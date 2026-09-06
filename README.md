@@ -54,7 +54,7 @@ against the 25 GiB budget.
    lune sync   # streams progress: fetch likes, resolve download URLs, download
    ```
 
-   Tracks land under `/Музыка/Artist/Album/NN Title.m4a` (the collection root
+   Tracks land under `~/Музыка/Artist/Album/NN Title.m4a` (the XDG music directory; the collection root
    and the 25 GiB budget are both changeable settings). A second `lune sync`
    right after should report zero new tracks — everything already on disk is
    left alone.

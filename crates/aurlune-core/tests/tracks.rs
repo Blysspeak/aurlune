@@ -54,7 +54,7 @@ async fn upsert_inserts_all_three_fixture_tracks_with_expected_fields() {
     assert_eq!(
         adeleine.lang_class,
         LangClass::Other,
-        "default before recompute"
+        "all-Latin fixture, no FR-013 signal, derived on upsert"
     );
     assert_eq!(adeleine.lang_override, None);
     assert!(adeleine.liked);
@@ -76,6 +76,11 @@ async fn upsert_inserts_all_three_fixture_tracks_with_expected_fields() {
     assert!(mi_love.explicit);
     assert!(mi_love.liked);
     assert_eq!(mi_love.source, TrackSource::Sync);
+    assert_eq!(
+        mi_love.lang_class,
+        LangClass::Ru,
+        "Cyrillic artist \"Эндшпиль\" plus rusrap genre, derived on upsert"
+    );
 
     // Claude-added: downloaded from the start, liked=0 until an explicit like
     // (data-model.md state transitions).
@@ -91,6 +96,11 @@ async fn upsert_inserts_all_three_fixture_tracks_with_expected_fields() {
     assert!(!drama.explicit, "no contentWarning field on this album");
     assert!(!drama.liked);
     assert_eq!(drama.source, TrackSource::Claude);
+    assert_eq!(
+        drama.lang_class,
+        LangClass::Ru,
+        "Cyrillic title \"драма\", derived on upsert"
+    );
 }
 
 #[tokio::test]
@@ -328,9 +338,20 @@ async fn pool_excludes_undownloaded_and_unliked_sync_tracks_but_keeps_claude() {
         .await
         .expect("mark_unliked MI LOVE");
 
+    // Both overrides fight their track's *automatic* class: Adeleine
+    // upserts as Other (all-Latin) and is overridden to Ru; драма upserts
+    // as Ru (Cyrillic title) and is overridden to Other. The ru_pool/
+    // other_pool assertions below only come out as expected if `pool()`
+    // is actually consulting `effective_lang()` (override wins) rather
+    // than the raw `lang_class` column -- so this test doubles as proof
+    // of override precedence inside `pool()`, not just of the two
+    // exclusion invariants its name describes.
     tracks::set_lang_override(&pool, ADELEINE_ID, Some(LangClass::Ru))
         .await
         .expect("override Adeleine to ru");
+    tracks::set_lang_override(&pool, DRAMA_ID, Some(LangClass::Other))
+        .await
+        .expect("override драма to other");
 
     let default_pool = tracks::pool(&pool, PoolFilter::default())
         .await
@@ -366,5 +387,48 @@ async fn pool_excludes_undownloaded_and_unliked_sync_tracks_but_keeps_claude() {
     assert_eq!(
         other_pool.iter().map(|t| t.id).collect::<HashSet<_>>(),
         HashSet::from([DRAMA_ID])
+    );
+}
+
+/// A metadata refresh (second `upsert` over the same id) must re-derive
+/// `lang_class` from scratch rather than keep whatever a prior, unrelated
+/// write left in that column -- so a stale `lang_class` (however it got
+/// there: a hand-edited row, a bug in an older build) self-heals on the
+/// next sync. `lang_override`, in contrast, is catalogue-owned bookkeeping
+/// this function must never touch, so it survives the same refresh intact.
+#[tokio::test]
+async fn upsert_on_conflict_rederives_lang_class_but_leaves_override_alone() {
+    let (_dir, pool) = fresh_pool().await;
+    let items = fixture_tracks();
+    tracks::upsert(&pool, &items[2], TrackSource::Sync, true, Utc::now())
+        .await
+        .expect("upsert драма");
+
+    // Simulate a stale/corrupt automatic class, bypassing `lang::classify`
+    // entirely (raw SQL, the same way a hand-edited row or an older buggy
+    // build could have left it).
+    sqlx::query("UPDATE tracks SET lang_class = 'other' WHERE id = ?")
+        .bind(DRAMA_ID)
+        .execute(&pool)
+        .await
+        .expect("force lang_class to other");
+    tracks::set_lang_override(&pool, DRAMA_ID, Some(LangClass::Other))
+        .await
+        .expect("set override to other");
+
+    let refreshed = tracks::upsert(&pool, &items[2], TrackSource::Sync, true, Utc::now())
+        .await
+        .expect("re-upsert драма");
+
+    assert_eq!(
+        refreshed.lang_class,
+        LangClass::Ru,
+        "conflict path must re-derive from the fixture's Cyrillic title, \
+         not keep the forced 'other'"
+    );
+    assert_eq!(
+        refreshed.lang_override,
+        Some(LangClass::Other),
+        "a metadata refresh must never touch a manual override"
     );
 }

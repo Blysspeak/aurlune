@@ -20,7 +20,13 @@
 //! mpv is the *server* side of the IPC socket (`--input-ipc-server` makes
 //! mpv bind and listen); this module only ever connects to it, never
 //! binds or unlinks the socket path itself -- unlike `control.rs`'s
-//! `bind_socket`, which owns `control.sock` outright.
+//! `bind_socket`, which owns `control.sock` outright. [`spawn_and_connect`]
+//! does `create_dir_all` the socket's *parent directory* before spawning
+//! mpv (a clean `XDG_RUNTIME_DIR` has no `aurlune/` subdirectory the very
+//! first time a daemon runs there), but that is the extent of this
+//! module's involvement with the path on disk -- mpv still binds the
+//! socket file itself, this module only guarantees the directory it will
+//! bind into already exists.
 //!
 //! Process supervision: [`Mpv::spawn`] starts a background task that
 //! spawns mpv, connects, and runs the request/event loop; if that session
@@ -35,6 +41,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -63,6 +71,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Failure talking to mpv over its IPC socket.
 #[derive(Debug, thiserror::Error)]
 pub enum MpvError {
+    #[error("failed to create mpv socket directory {path}: {source}")]
+    CreateSocketDir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("failed to spawn mpv binary {bin}: {source}")]
     Spawn {
         bin: String,
@@ -159,6 +173,10 @@ struct Outgoing {
 pub struct Mpv {
     commands: mpsc::Sender<Outgoing>,
     events: broadcast::Sender<MpvEvent>,
+    /// Whether the supervised IPC session is currently connected -- set by
+    /// [`supervisor`], read by [`Self::is_connected`] (`control.rs`'s
+    /// `status` response).
+    connected: Arc<AtomicBool>,
 }
 
 impl Mpv {
@@ -169,10 +187,18 @@ impl Mpv {
         let (commands_tx, commands_rx) = mpsc::channel(32);
         let (events_tx, _first_receiver) = broadcast::channel(64);
         let supervised_events = events_tx.clone();
-        tokio::spawn(supervisor(socket_path, commands_rx, supervised_events));
+        let connected = Arc::new(AtomicBool::new(false));
+        let supervised_connected = Arc::clone(&connected);
+        tokio::spawn(supervisor(
+            socket_path,
+            commands_rx,
+            supervised_events,
+            supervised_connected,
+        ));
         Mpv {
             commands: commands_tx,
             events: events_tx,
+            connected,
         }
     }
 
@@ -182,6 +208,15 @@ impl Mpv {
     /// issuing their first command.
     pub fn subscribe(&self) -> broadcast::Receiver<MpvEvent> {
         self.events.subscribe()
+    }
+
+    /// Whether the supervised IPC session is currently connected -- `true`
+    /// from just after a successful [`spawn_and_connect`] until
+    /// `run_session` returns (mpv exited, the socket dropped, or every
+    /// [`Mpv`] handle was dropped), `false` otherwise, including the whole
+    /// window between a lost session and the next respawn.
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
     }
 
     pub async fn loadfile(&self, path: &str, mode: LoadMode) -> Result<Value, MpvError> {
@@ -252,6 +287,7 @@ async fn supervisor(
     socket_path: PathBuf,
     mut commands: mpsc::Receiver<Outgoing>,
     events: broadcast::Sender<MpvEvent>,
+    connected: Arc<AtomicBool>,
 ) {
     let mut next_request_id: i64 = 1;
     let mut is_reconnect = false;
@@ -260,11 +296,13 @@ async fn supervisor(
         let stream = match spawn_and_connect(&socket_path).await {
             Ok(stream) => stream,
             Err(error) => {
+                connected.store(false, Ordering::Relaxed);
                 tracing::warn!(%error, "mpv spawn/connect failed, retrying");
                 sleep(RESPAWN_BACKOFF).await;
                 continue;
             }
         };
+        connected.store(true, Ordering::Relaxed);
 
         if is_reconnect {
             // `send` only fails when every receiver has been dropped,
@@ -273,7 +311,9 @@ async fn supervisor(
         }
         is_reconnect = true;
 
-        match run_session(stream, &mut commands, &events, &mut next_request_id).await {
+        let session_end = run_session(stream, &mut commands, &events, &mut next_request_id).await;
+        connected.store(false, Ordering::Relaxed);
+        match session_end {
             SessionEnd::ChannelClosed => return,
             SessionEnd::Disconnected => {
                 tracing::warn!("mpv IPC session ended, respawning");
@@ -283,11 +323,23 @@ async fn supervisor(
     }
 }
 
-/// Spawns mpv with research.md R2's flags, then retries connecting to its
-/// IPC socket until it succeeds or [`CONNECT_TIMEOUT`] elapses. mpv binds
-/// that socket itself (it is the IPC server); this function only ever
-/// connects, never binds or removes anything at `socket_path`.
+/// Ensures `socket_path`'s parent directory exists (a clean
+/// `XDG_RUNTIME_DIR` has no `aurlune/` subdirectory the first time any
+/// generation of mpv runs there), then spawns mpv with research.md R2's
+/// flags and retries connecting to its IPC socket until it succeeds or
+/// [`CONNECT_TIMEOUT`] elapses. mpv binds that socket itself (it is the
+/// IPC server); this function only ever connects, never binds or removes
+/// anything at `socket_path` -- only the directory it lives in.
 async fn spawn_and_connect(socket_path: &Path) -> Result<UnixStream, MpvError> {
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|source| MpvError::CreateSocketDir {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+
     let bin = mpv_binary();
     let child = Command::new(&bin)
         .arg("--idle=yes")

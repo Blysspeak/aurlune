@@ -8,7 +8,8 @@
 
 use std::path::PathBuf;
 
-use aurlune_core::catalogue::db;
+use aurlune_core::catalogue::{db, tracks};
+use aurlune_core::protocol::LangClass;
 use aurlune_core::sync::runner::{SyncOutcome, SyncRunner, Trigger};
 use aurlune_core::yandex::client::YandexClient;
 use serde_json::Value;
@@ -26,6 +27,11 @@ const UID: i64 = 123_456_789;
 
 const AUDIO_BYTES: &[u8] = b"FAKE-AUDIO-BYTES-FOR-SYNC-RUNNER-TEST";
 const COVER_BYTES: &[u8] = b"FAKE-COVER-BYTES-FOR-SYNC-RUNNER-TEST";
+
+/// Track ids from `tests/fixtures/README.md`'s "Track selection" table.
+const ADELEINE_ID: i64 = 108_088_677;
+const MI_LOVE_ID: i64 = 153_992_687;
+const DRAMA_ID: i64 = 147_905_229;
 
 /// A freshly migrated, empty temp catalogue DB.
 async fn fresh_pool() -> (tempfile::TempDir, SqlitePool) {
@@ -166,6 +172,28 @@ async fn full_run_downloads_three_fixture_tracks_then_a_second_run_finds_nothing
     assert_eq!(first.bytes_added, (AUDIO_BYTES.len() * 3) as u64);
     assert!(first.error.is_none());
     assert!(first.finished_at >= first.started_at);
+
+    // Acceptance criterion for the FR-013-on-sync bug: the sync path itself
+    // (not a separate `lang.recompute` call, which this test never makes)
+    // must classify each track as it is written. MI LOVE and драма each
+    // carry an FR-013 signal (Cyrillic artist name + rusrap genre; Cyrillic
+    // title, `fixtures/README.md`'s "Track selection" table) and must come
+    // out `ru`; Adeleine has no such signal and must stay `other`.
+    let adeleine = tracks::by_id(&pool, ADELEINE_ID)
+        .await
+        .expect("by_id Adeleine")
+        .expect("Adeleine row present after sync");
+    assert_eq!(adeleine.lang_class, LangClass::Other);
+    let mi_love = tracks::by_id(&pool, MI_LOVE_ID)
+        .await
+        .expect("by_id MI LOVE")
+        .expect("MI LOVE row present after sync");
+    assert_eq!(mi_love.lang_class, LangClass::Ru);
+    let drama = tracks::by_id(&pool, DRAMA_ID)
+        .await
+        .expect("by_id драма")
+        .expect("драма row present after sync");
+    assert_eq!(drama.lang_class, LangClass::Ru);
 
     // fixtures/README.md's trackPosition.index per track: Adeleine 6,
     // MI LOVE 8, драма 1.

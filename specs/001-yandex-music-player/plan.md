@@ -14,7 +14,7 @@ Nightly sync of the owner's Yandex Music likes into `/Музыка` (AAC 192, SQ
 
 **Primary Dependencies**: tokio, reqwest (rustls), sqlx (sqlite), mpris-server 0.10, notify-rust 4, rmcp 3, clap 4, ratatui 0.30, quick-xml, md-5, chrono, tracing
 
-**Storage**: SQLite (WAL) at `$XDG_DATA_HOME/aurlune/aurlune.db`; audio files under `/Музыка`; covers under `$XDG_CACHE_HOME/aurlune/covers`
+**Storage**: SQLite (WAL) at `$XDG_DATA_HOME/aurlune/aurlune.db`; audio files under `~/Музыка` (XDG music directory); covers under `$XDG_CACHE_HOME/aurlune/covers`
 
 **Testing**: `cargo test --workspace`: unit + recorded Yandex fixtures + fake mpv IPC socket + fake control socket; one `--ignored` live smoke outside CI
 

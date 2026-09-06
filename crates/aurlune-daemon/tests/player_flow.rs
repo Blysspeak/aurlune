@@ -280,6 +280,81 @@ async fn play_then_next_marks_the_first_track_skipped() {
     );
 }
 
+/// Proof for the wall-clock anchor design (see `player.rs`'s module doc):
+/// `position_ms` grows while `Playing` with no IPC request behind it (the
+/// harness only ever answers `loadfile` and `set_property pause` here, no
+/// `observe_property`), then freezes once `pause` folds it back into
+/// `inner.position_ms` and drops the anchor.
+#[tokio::test]
+async fn position_advances_while_playing_and_freezes_on_pause() {
+    let _mpv_bin = MpvBinGuard::set();
+    let (_db_dir, pool) = fresh_pool().await;
+    insert_playable_track(&pool, 40, "Track Forty", "track-forty.m4a").await;
+
+    let runtime_dir = tempfile::tempdir().expect("temp runtime dir");
+    let (listener, mpv) = spawn_fake_mpv(runtime_dir.path());
+    let mut session = FakeSession::accept(&listener).await;
+
+    let player = Player::start(pool.clone(), mpv, Box::new(NoopNotifier::default()))
+        .await
+        .expect("start player");
+
+    let play_call = tokio::spawn({
+        let player = player.clone();
+        async move { player.play(None, "cli").await }
+    });
+    let request = session.next_request().await;
+    let request_id = request["request_id"].as_i64().expect("request_id");
+    session.respond_success(request_id).await;
+    play_call
+        .await
+        .expect("play task must not panic")
+        .expect("play must resolve Ok");
+
+    let first_read = player.snapshot().await.position_ms;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let second_read = player.snapshot().await.position_ms;
+    assert!(
+        second_read > first_read,
+        "position must grow while playing: {first_read} then {second_read}"
+    );
+    assert!(
+        second_read >= 250,
+        "position must reflect roughly the elapsed sleep, got {second_read}"
+    );
+
+    let pause_call = tokio::spawn({
+        let player = player.clone();
+        async move { player.pause().await }
+    });
+    let request = session.next_request().await;
+    assert_eq!(request["command"], json!(["set_property", "pause", true]));
+    let request_id = request["request_id"].as_i64().expect("request_id");
+    session.respond_success(request_id).await;
+    pause_call
+        .await
+        .expect("pause task must not panic")
+        .expect("pause must resolve Ok");
+
+    let paused_first = player.snapshot().await.position_ms;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let paused_second = player.snapshot().await.position_ms;
+    assert_eq!(
+        paused_first, paused_second,
+        "position must freeze once paused (no live anchor left to accrue against)"
+    );
+
+    let persisted: i64 =
+        sqlx::query_scalar("SELECT current_position_ms FROM player_state WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("read persisted position");
+    assert!(
+        persisted > 0,
+        "player_state.current_position_ms must be honest after pause, got {persisted}"
+    );
+}
+
 #[tokio::test]
 async fn eof_marks_the_current_track_completed_and_starts_another() {
     let _mpv_bin = MpvBinGuard::set();

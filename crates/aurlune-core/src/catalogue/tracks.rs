@@ -211,17 +211,21 @@ fn row_to_track(row: SqliteRow) -> Result<TrackRow, TracksError> {
 /// from the start, liked=0 until an explicit like"). On conflict (existing
 /// `id`), remote metadata fields are refreshed and `liked`/`unliked_at`
 /// follow the new `liked` value, but catalogue-owned bookkeeping —
-/// `added_at`, `liked_at`, `source`, `lang_class`, `lang_override`,
-/// download fields — is left untouched: those belong to `mark_downloaded`,
-/// `mark_unliked`, `set_lang_override` and `lang::recompute_all` (T011),
-/// not to a metadata refresh.
+/// `added_at`, `liked_at`, `source`, `lang_override`, download fields — is
+/// left untouched: those belong to `mark_downloaded`, `mark_unliked` and
+/// `set_lang_override`, not to a metadata refresh.
 ///
-/// `lang_class` is set to `'other'` on first insert (the schema's CHECK
-/// forces one of `'ru'`/`'other'`, and classification is `lang.rs`'s job,
-/// not this one's — a later `lang.recompute_all` corrects it). `lyrics_lang`
-/// is always stored `NULL`: none of the current fixtures expose a lyrics
-/// language field, so there is nothing to test against; T014/T015 should
-/// wire it once the real endpoint response is known.
+/// `lang_class` is derived on every call (insert *and* conflict) via
+/// [`crate::lang::classify`] over the fields this JSON object carries
+/// (`lyrics_lang` is not among them, see below, so it is always passed as
+/// `None` here); a manual [`set_lang_override`] is never written by this
+/// function and still wins through [`TrackRow::effective_lang`] regardless
+/// of what `lang_class` re-derives to. `lang::recompute_all` remains useful
+/// to correct rows classified before this function derived on write, or
+/// after `lang.rs`'s own signals change. `lyrics_lang` is always stored
+/// `NULL`: none of the current fixtures expose a lyrics language field, so
+/// there is nothing to test against; T014/T015 should wire it once the
+/// real endpoint response is known.
 pub async fn upsert(
     pool: &SqlitePool,
     raw_track: &Value,
@@ -250,6 +254,13 @@ pub async fn upsert(
     let raw_json_text = raw_track.to_string();
     let now_text = now.to_rfc3339();
     let liked_at: Option<String> = liked.then(|| now_text.clone());
+    let lang_class = crate::lang::classify(
+        &parsed.title,
+        &artists,
+        album_title.as_deref(),
+        genre.as_deref(),
+        None,
+    );
 
     sqlx::query(
         "INSERT INTO tracks ( \
@@ -269,6 +280,7 @@ pub async fn upsert(
             has_lyrics = excluded.has_lyrics, \
             lyrics_lang = excluded.lyrics_lang, \
             cover_uri = excluded.cover_uri, \
+            lang_class = excluded.lang_class, \
             liked = excluded.liked, \
             unliked_at = CASE WHEN excluded.liked THEN NULL ELSE tracks.unliked_at END, \
             raw_json = excluded.raw_json",
@@ -285,7 +297,7 @@ pub async fn upsert(
     .bind(parsed.lyrics_available)
     .bind(None::<String>)
     .bind(parsed.cover_uri)
-    .bind(lang_to_sql(LangClass::Other))
+    .bind(lang_to_sql(lang_class))
     .bind(liked)
     .bind(liked_at)
     .bind(source_to_sql(source))

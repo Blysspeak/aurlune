@@ -58,11 +58,21 @@
 //!   is the one exception: it never touches sqlx (only the in-memory
 //!   `inner` mutex), so it awaits its own result directly like a normal
 //!   method.
+//! - **`position_ms` is a wall-clock anchor, not an observed mpv
+//!   property.** `PlayerInner::playing_since` records the `Instant` of the
+//!   last mpv-acknowledged transition into `Playing`; `live_position_ms`
+//!   adds elapsed wall-clock time to the last-known `position_ms`, clamped
+//!   to the current track's `duration_ms` when known. Rejected
+//!   alternative: `mpv.observe_property("time-pos")` from a background
+//!   task -- every daemon integration harness drives its fake mpv through
+//!   a strict `next_request`/`respond_success` sequence, and an extra,
+//!   independently-timed IPC request would land at a nondeterministic
+//!   point in that sequence and break or flake all of them.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use mpris_server::{PlaybackStatus, Property};
@@ -117,6 +127,11 @@ struct PlayerInner {
     /// session -- see the module doc's "Restore never touches mpv" note.
     loaded_in_mpv: bool,
     position_ms: i64,
+    /// `Instant` of the last mpv-acknowledged transition into `Playing`,
+    /// or `None` while paused/stopped -- see the module doc's
+    /// "`position_ms` is a wall-clock anchor" bullet. [`live_position_ms`]
+    /// is the only reader.
+    playing_since: Option<Instant>,
     volume: u8,
     filter_non_russian: bool,
     started_by: String,
@@ -191,6 +206,7 @@ impl Player {
                 event_started_at: None,
                 loaded_in_mpv: false,
                 position_ms: persisted.current_position_ms,
+                playing_since: None,
                 volume: persisted.volume,
                 filter_non_russian: persisted.filter_non_russian,
                 started_by: persisted.started_by.unwrap_or_else(|| "auto".to_string()),
@@ -263,6 +279,7 @@ impl Player {
                     self.mpv.set_pause(false).await?;
                     inner.status = PlaybackStatus::Playing;
                     inner.started_by = source.to_string();
+                    inner.playing_since = Some(Instant::now());
                     self.persist(&inner).await?;
                     self.push_status_changed(PlaybackStatus::Playing).await;
                     return Ok(());
@@ -305,6 +322,8 @@ impl Player {
             return Ok(());
         }
         self.mpv.set_pause(true).await?;
+        inner.position_ms = live_position_ms(&inner);
+        inner.playing_since = None;
         inner.status = PlaybackStatus::Paused;
         self.persist(&inner).await?;
         self.push_status_changed(PlaybackStatus::Paused).await;
@@ -325,6 +344,8 @@ impl Player {
             return Ok(());
         }
         self.mpv.set_pause(true).await?;
+        inner.position_ms = live_position_ms(&inner);
+        inner.playing_since = None;
         inner.status = PlaybackStatus::Stopped;
         inner.current = None;
         inner.current_event_id = None;
@@ -374,7 +395,9 @@ impl Player {
             return Ok(());
         }
         self.mpv.seek(offset_ms as f64 / 1000.0, "relative").await?;
-        inner.position_ms = (inner.position_ms + offset_ms).max(0);
+        let base = live_position_ms(&inner);
+        inner.position_ms = (base + offset_ms).max(0);
+        inner.playing_since = (inner.status == PlaybackStatus::Playing).then(Instant::now);
         self.persist(&inner).await?;
         self.push_seeked(inner.position_ms).await;
         Ok(())
@@ -393,6 +416,7 @@ impl Player {
             .seek(position_ms as f64 / 1000.0, "absolute")
             .await?;
         inner.position_ms = position_ms.max(0);
+        inner.playing_since = (inner.status == PlaybackStatus::Playing).then(Instant::now);
         self.persist(&inner).await?;
         self.push_seeked(inner.position_ms).await;
         Ok(())
@@ -429,9 +453,15 @@ impl Player {
         PlayerSnapshot {
             status: inner.status,
             track: inner.current.as_ref().map(track_row_to_protocol),
-            position_ms: inner.position_ms,
+            position_ms: live_position_ms(&inner),
             volume: inner.volume,
         }
+    }
+
+    /// Whether the supervised mpv IPC session is currently connected
+    /// (`control.rs`'s `status` response; see [`crate::mpv::Mpv::is_connected`]).
+    pub fn mpv_connected(&self) -> bool {
+        self.mpv.is_connected()
     }
 
     /// Reacts to mpv's `end-file` (`eof`): closes the current track as
@@ -475,6 +505,7 @@ impl Player {
                 inner.event_started_at = None;
                 inner.loaded_in_mpv = false;
                 inner.position_ms = 0;
+                inner.playing_since = None;
                 self.persist(inner).await?;
                 self.push_track_changed(PlaybackStatus::Stopped, None).await;
                 Ok(())
@@ -536,6 +567,7 @@ impl Player {
         inner.event_started_at = Some(now);
         inner.loaded_in_mpv = true;
         inner.position_ms = 0;
+        inner.playing_since = Some(Instant::now());
         inner.status = PlaybackStatus::Playing;
         inner.started_by = source.to_string();
         inner.current = Some(track.clone());
@@ -582,7 +614,7 @@ impl Player {
              WHERE id = 1",
         )
         .bind(current_track_id)
-        .bind(inner.position_ms)
+        .bind(live_position_ms(inner))
         .bind(status_to_sql(inner.status))
         .bind(&inner.started_by)
         .bind(paused_at)
@@ -909,6 +941,25 @@ fn splitmix64(seed: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// The position reported to every caller (`snapshot`, `persist`): the last
+/// mpv-acknowledged `position_ms` plus wall-clock time elapsed since
+/// `playing_since` (`0` while `playing_since` is `None`, i.e. paused or
+/// stopped), clamped to the current track's `duration_ms` when known so a
+/// slow poller never reports past the end of the file. See the module
+/// doc's "`position_ms` is a wall-clock anchor" bullet for why this reads
+/// a clock instead of an observed mpv property.
+fn live_position_ms(inner: &PlayerInner) -> i64 {
+    let elapsed_ms = inner
+        .playing_since
+        .map(|since| since.elapsed().as_millis() as i64)
+        .unwrap_or(0);
+    let position_ms = inner.position_ms + elapsed_ms;
+    match inner.current.as_ref().and_then(|track| track.duration_ms) {
+        Some(duration_ms) => position_ms.min(duration_ms),
+        None => position_ms,
+    }
 }
 
 /// Maps a catalogue row to the control-protocol `track` DTO. `cover_path`

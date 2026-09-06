@@ -335,3 +335,68 @@ async fn next_event(events: &mut tokio::sync::broadcast::Receiver<MpvEvent>) -> 
         .expect("an event before the timeout")
         .expect("event channel must not lag or close")
 }
+
+/// Polls [`Mpv::is_connected`] every 20ms until it equals `expected` or 2s
+/// elapse, panicking (test failure) on timeout -- there is no other
+/// synchronisation point for a background supervisor flipping an atomic.
+async fn wait_for_connected(mpv: &Mpv, expected: bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if mpv.is_connected() == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "is_connected() did not become {expected} before the timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn is_connected_tracks_the_live_session() {
+    let _mpv_bin = MpvBinGuard::set();
+    let runtime_dir = tempfile::tempdir().expect("temp runtime dir");
+    let socket_path = runtime_dir.path().join("mpv.sock");
+
+    let listener = bind_fake_server(&socket_path);
+    let mpv = Mpv::spawn(socket_path.clone());
+
+    let first_session = FakeSession::accept(&listener).await;
+    wait_for_connected(&mpv, true).await;
+
+    // Dropping the session from mpv's side must flip the flag back to
+    // false, not just leave it stuck at whatever the last session set.
+    drop(first_session);
+    wait_for_connected(&mpv, false).await;
+
+    let _second_session = FakeSession::accept(&listener).await;
+    wait_for_connected(&mpv, true).await;
+}
+
+#[tokio::test]
+async fn spawn_creates_the_socket_parent_dir() {
+    let _mpv_bin = MpvBinGuard::set();
+    let runtime_dir = tempfile::tempdir().expect("temp runtime dir");
+    let nested_dir = runtime_dir.path().join("nested");
+    let socket_path = nested_dir.join("mpv.sock");
+    assert!(!nested_dir.exists(), "the nested dir must not pre-exist");
+
+    // No listener bound here on purpose: the stub binary
+    // (`AURLUNE_MPV_BIN`, `/usr/bin/true`) never binds `socket_path`
+    // itself, so this only proves `spawn_and_connect` creates the parent
+    // directory before that (failed) connect attempt, not a full session.
+    let _mpv = Mpv::spawn(socket_path);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if nested_dir.is_dir() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the socket's parent directory was never created"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

@@ -17,8 +17,6 @@ const KEY_NOTIFICATIONS: &str = "notifications";
 const KEY_AUTOSTART_IDLE_MINUTES: &str = "autostart_idle_minutes";
 const KEY_QUALITY: &str = "quality";
 
-/// Default collection root (data-model.md: `collection_root (/Музыка)`).
-pub const DEFAULT_COLLECTION_ROOT: &str = "/Музыка";
 /// Default disk budget: 25 GiB (data-model.md: `budget_bytes (25 GiB)`).
 pub const DEFAULT_BUDGET_BYTES: u64 = 25 * 1024 * 1024 * 1024;
 /// Default nightly sync hour, local time (data-model.md: `sync_hour_local (4)`).
@@ -41,6 +39,25 @@ pub enum SettingsError {
     InvalidPath,
     #[error("sync_hour_local must be 0..=23, got {0}")]
     InvalidSyncHour(u8),
+    #[error("HOME is not set")]
+    NoHomeDir,
+}
+
+/// Default collection root when `collection_root` has never been set
+/// (data-model.md's default used to be the bare, root-level `/Музыка`;
+/// the owner wants the library under their home directory instead).
+/// Prefers the XDG user music directory (`dirs::audio_dir`, which reads
+/// `XDG_MUSIC_DIR` from `~/.config/user-dirs.dirs`) and falls back to
+/// `$HOME/Музыка` (the old constant's own last path component) when no
+/// XDG music directory is configured. Fails with [`SettingsError::NoHomeDir`]
+/// only when neither is resolvable, i.e. `HOME` itself is unset.
+pub fn default_collection_root() -> Result<PathBuf, SettingsError> {
+    if let Some(audio_dir) = dirs::audio_dir() {
+        return Ok(audio_dir);
+    }
+    dirs::home_dir()
+        .map(|home| home.join("Музыка"))
+        .ok_or(SettingsError::NoHomeDir)
 }
 
 async fn get_raw(pool: &SqlitePool, key: &str) -> Result<Option<String>, SettingsError> {
@@ -81,11 +98,12 @@ fn parse_bool(key: &'static str, value: String) -> Result<bool, SettingsError> {
     }
 }
 
-/// Reads `collection_root`, defaulting to [`DEFAULT_COLLECTION_ROOT`].
+/// Reads `collection_root`, defaulting to [`default_collection_root`] when
+/// the setting has never been written.
 pub async fn get_collection_root(pool: &SqlitePool) -> Result<PathBuf, SettingsError> {
     match get_raw(pool, KEY_COLLECTION_ROOT).await? {
         Some(value) => Ok(PathBuf::from(value)),
-        None => Ok(PathBuf::from(DEFAULT_COLLECTION_ROOT)),
+        None => default_collection_root(),
     }
 }
 
@@ -196,7 +214,7 @@ mod tests {
             get_collection_root(&pool)
                 .await
                 .expect("get collection_root"),
-            PathBuf::from(DEFAULT_COLLECTION_ROOT)
+            default_collection_root().expect("default_collection_root")
         );
         assert_eq!(
             get_budget_bytes(&pool).await.expect("get budget_bytes"),
@@ -238,6 +256,21 @@ mod tests {
                 .await
                 .expect("get collection_root"),
             custom
+        );
+    }
+
+    #[test]
+    fn default_collection_root_is_absolute_and_not_under_the_filesystem_root() {
+        let root = default_collection_root().expect("default_collection_root");
+
+        assert!(
+            root.is_absolute(),
+            "expected an absolute path, got {root:?}"
+        );
+        assert_ne!(
+            root.parent(),
+            Some(Path::new("/")),
+            "expected the default to live under the home directory, not directly under /, got {root:?}"
         );
     }
 

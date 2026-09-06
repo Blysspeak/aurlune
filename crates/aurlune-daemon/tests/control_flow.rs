@@ -479,7 +479,7 @@ async fn playback_and_queue_commands_round_trip_in_process() {
     assert_eq!(data["track"], Value::Null);
     assert_eq!(data["queue_len"], json!(0));
     assert_eq!(data["volume"], json!(100));
-    assert_eq!(data["filter_non_russian"], json!(false));
+    assert_eq!(data["filter_non_russian"], json!(true));
 
     // `queue.add` two tracks: `queue.list`'s shape, dense 0-based positions.
     let queue_add = client

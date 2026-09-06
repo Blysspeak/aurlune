@@ -1,6 +1,6 @@
 # Quickstart: prove 001-yandex-music-player end to end
 
-Prerequisites: Arch + KDE Plasma (Wayland), mpv ≥ 0.40, `~/.config/ym/token` (0600), `/Музыка` writable, Rust 1.98.
+Prerequisites: Arch + KDE Plasma (Wayland), mpv ≥ 0.40, `~/.config/ym/token` (0600), `~/Музыка` (XDG music directory) writable, Rust 1.98.
 
 ```bash
 cargo build --release
