@@ -1,7 +1,7 @@
 pub mod daemon;
-mod filter;
+pub mod filter;
 mod history;
-mod lang;
+pub mod lang;
 mod like;
 mod mcp;
 pub mod play;

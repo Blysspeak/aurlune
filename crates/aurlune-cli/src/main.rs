@@ -2,9 +2,10 @@
 //! wired `sync` and `status`; T029 adds `daemon install|start|stop|status`
 //! (`commands::daemon`, systemd user unit management -- no control socket
 //! involved); T028 adds `play`/`pause`/`toggle`/`stop`/`next`/`prev`/`now`
-//! (`commands::play`, one control-socket command each). Every other row of
-//! the contract's table lands with its own task and extends [`SubCommand`]
-//! the same way.
+//! (`commands::play`, one control-socket command each); T031 adds
+//! `filter on|off` (`commands::filter`) and `lang set|recompute`
+//! (`commands::lang`). Every other row of the contract's table lands with
+//! its own task and extends [`SubCommand`] the same way.
 
 mod client;
 mod commands;
@@ -16,6 +17,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use commands::daemon::DaemonCommand;
+use commands::filter::FilterCommand;
+use commands::lang::LangCommand;
 
 /// Global flags apply to every subcommand (contracts/cli.md: "Global
 /// flags: `--json`, `--socket <path>`").
@@ -63,6 +66,16 @@ enum SubCommand {
     Prev,
     /// Show what is currently playing.
     Now,
+    /// Toggle the non-Russian-only automatic-selection filter.
+    Filter {
+        #[command(subcommand)]
+        action: FilterCommand,
+    },
+    /// Manage per-track language classification.
+    Lang {
+        #[command(subcommand)]
+        action: LangCommand,
+    },
 }
 
 #[tokio::main]
@@ -84,5 +97,7 @@ async fn main() -> ExitCode {
         SubCommand::Next => commands::play::next(socket_path, cli.json).await,
         SubCommand::Prev => commands::play::prev(socket_path, cli.json).await,
         SubCommand::Now => commands::play::now(socket_path, cli.json).await,
+        SubCommand::Filter { action } => commands::filter::run(socket_path, cli.json, action).await,
+        SubCommand::Lang { action } => commands::lang::run(socket_path, cli.json, action).await,
     }
 }

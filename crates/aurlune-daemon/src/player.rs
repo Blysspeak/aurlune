@@ -385,6 +385,21 @@ impl Player {
         Ok(())
     }
 
+    /// `filter.set {non_russian_only}` (T030, control.rs): flips the
+    /// automatic-selection language filter [`Self::select_next`] reads on
+    /// every shuffle pick, and persists it immediately so a restart sees
+    /// the same value ([`load_persisted_state`]). Never consulted by an
+    /// explicit `play {track_id}` or `queue.add` -- both reach a track by
+    /// id directly and never call [`Self::select_next`], so neither is
+    /// affected by this flag (contracts/control-protocol.md `filter.set`'s
+    /// own scope: "applied to automatic selection only").
+    pub async fn set_filter_non_russian(&self, value: bool) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().await;
+        inner.filter_non_russian = value;
+        self.persist(&inner).await?;
+        Ok(())
+    }
+
     pub async fn snapshot(&self) -> PlayerSnapshot {
         let inner = self.inner.lock().await;
         PlayerSnapshot {

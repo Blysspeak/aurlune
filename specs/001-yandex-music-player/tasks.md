@@ -89,9 +89,9 @@
 
 **Independent Test**: 50 × `lune next --json` → all `lang == other`; `lune filter off` → Russian appears; sync still fetches Russian likes
 
-- [ ] T030 [US3] Add `filter.set`, `lang.override`, `lang.recompute` to `crates/aurlune-daemon/src/control.rs` and persist `filter_non_russian` in player_state; explicit `play {track_id}` and `queue.add` bypass the filter; proof: `tests/filter_flow.rs`: with filter on, 50 auto-advances over a mixed catalogue never yield `ru`; explicit queue of a `ru` track plays
-- [ ] T031 [P] [US3] Implement `commands/filter.rs` and `commands/lang.rs` in `crates/aurlune-cli/src/commands/`; `status` shows filter; proof: `tests/cli_filter.rs`
-- [ ] T032 [P] [US3] Add the acceptance replay `crates/aurlune-core/tests/lang_replay.rs` (`#[ignore]`) that runs the rule over `/tmp/vlad-portrait/music/tracks.jsonl` when present and asserts 804 ± 5 non-Russian; proof: passes on the owner's machine, number recorded in research.md R10
+- [X] T030 [US3] Add `filter.set`, `lang.override`, `lang.recompute` to `crates/aurlune-daemon/src/control.rs` and persist `filter_non_russian` in player_state; explicit `play {track_id}` and `queue.add` bypass the filter; proof: `tests/filter_flow.rs`: with filter on, 50 auto-advances over a mixed catalogue never yield `ru`; explicit queue of a `ru` track plays
+- [X] T031 [P] [US3] Implement `commands/filter.rs` and `commands/lang.rs` in `crates/aurlune-cli/src/commands/`; `status` shows filter; proof: `tests/cli_filter.rs`
+- [X] T032 [P] [US3] Add the acceptance replay `crates/aurlune-core/tests/lang_replay.rs` (`#[ignore]`) that runs the rule over `/tmp/vlad-portrait/music/tracks.jsonl` when present and asserts 804 ± 5 non-Russian; proof: passes on the owner's machine, number recorded in research.md R10
 
 ---
 

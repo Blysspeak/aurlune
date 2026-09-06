@@ -11,7 +11,12 @@
 //! `aurlune-core` queue module to call into yet, see [`queue_items`]'s
 //! doc), plus `track`/`state`/`queue` on `subscribe` (see
 //! [`publish_events_for`]'s doc for exactly which commands raise which
-//! event, and its one known gap). Every other `Command` variant is
+//! event, and its one known gap). T030 adds `filter.set` (dispatched onto
+//! the new [`Player::set_filter_non_russian`], so a toggle actually reaches
+//! the in-memory value `select_next` reads, not just `player_state`'s
+//! column), `lang.override` and `lang.recompute` (both plain calls into
+//! `aurlune-core`'s `catalogue::tracks`/`lang` modules, same shape as the
+//! `queue.*` family's direct-SQL approach). Every other `Command` variant is
 //! wire-valid (protocol.rs already parses it) but this build cannot
 //! service it yet, so dispatch answers those with a single, honest
 //! placeholder error rather than refusing to compile or panicking on an
@@ -44,8 +49,10 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 
 use aurlune_core::catalogue::tracks::{self, TrackRow, TracksError};
+use aurlune_core::lang;
 use aurlune_core::protocol::{
-    ClientKind, Command, ErrorCode, ErrorPayload, Event, EventKind, Request, Response, Track,
+    ClientKind, Command, ErrorCode, ErrorPayload, Event, EventKind, LangOverrideArgs, Request,
+    Response, Track,
 };
 use aurlune_core::sync::runner::{SyncOutcome, SyncProgress, SyncRunner, Trigger};
 
@@ -383,6 +390,18 @@ async fn dispatch(request: &Request, state: &Arc<AppState>) -> Response {
                 )
             }
         },
+        Command::FilterSet(args) => {
+            match state
+                .player
+                .set_filter_non_russian(args.non_russian_only)
+                .await
+            {
+                Ok(()) => state_response(request.id, state).await,
+                Err(error) => player_error_response(request.id, "filter.set", error),
+            }
+        }
+        Command::LangOverride(args) => lang_override_response(request.id, args, &state.pool).await,
+        Command::LangRecompute => lang_recompute_response(request.id, &state.pool).await,
         _ => not_implemented_response(request.id),
     };
 
@@ -393,9 +412,10 @@ async fn dispatch(request: &Request, state: &Arc<AppState>) -> Response {
 }
 
 /// Every `Command` this build has not wired yet (search/like/download/
-/// filter/lang/facets/profile/history/feedback -- Phase 5/6/8 per
-/// tasks.md). The closed `ErrorCode` set (contracts/control-protocol.md's
-/// `Errors:` line) has no dedicated "not implemented" code; `bad_args` is
+/// facets/profile/history/feedback -- Phase 6/8 per tasks.md; `filter.set`/
+/// `lang.override`/`lang.recompute` landed in T030). The closed `ErrorCode`
+/// set (contracts/control-protocol.md's `Errors:` line) has no dedicated
+/// "not implemented" code; `bad_args` is
 /// the least-wrong existing one for "this daemon build cannot service this
 /// request", named honestly in the message rather than silently reused as
 /// if it meant something else.
@@ -656,6 +676,62 @@ fn player_error_response(id: u64, context: &str, error: PlayerError) -> Response
         tracing::error!(%error, context, "player command failed on an internal error");
     } else {
         tracing::warn!(%error, context, "player command rejected");
+    }
+    Response::err(
+        id,
+        ErrorPayload {
+            code,
+            message: format!("{context}: {error}"),
+            need: None,
+            free: None,
+        },
+    )
+}
+
+/// `lang.override {track_id, lang}`: sets or clears (`lang: null`) the
+/// manual override via `aurlune-core`'s `catalogue::tracks::set_lang_override`,
+/// then answers with the updated `track` (contracts/control-protocol.md:
+/// `lang.override` -> `track`). Bypasses nothing itself -- `filter.set`'s
+/// bypass rules are about track *selection*, not this direct-by-id write.
+async fn lang_override_response(id: u64, args: &LangOverrideArgs, pool: &SqlitePool) -> Response {
+    if let Err(error) = tracks::set_lang_override(pool, args.track_id, args.lang).await {
+        return tracks_error_response(id, "lang.override", error);
+    }
+    match tracks::by_id(pool, args.track_id).await {
+        Ok(Some(track)) => Response::ok(id, json!(track_row_to_track(&track))),
+        Ok(None) => {
+            tracks_error_response(id, "lang.override", TracksError::NotFound(args.track_id))
+        }
+        Err(error) => tracks_error_response(id, "lang.override", error),
+    }
+}
+
+/// `lang.recompute`: re-runs FR-013 classification over the whole catalogue
+/// via `aurlune-core::lang::recompute_all`, answering `{changed}`
+/// (contracts/control-protocol.md). Never touches `lang_override` (see that
+/// function's own doc), so a manual override from `lang.override` survives
+/// a recompute unchanged.
+async fn lang_recompute_response(id: u64, pool: &SqlitePool) -> Response {
+    match lang::recompute_all(pool).await {
+        Ok(changed) => Response::ok(id, json!({ "changed": changed })),
+        Err(error) => tracks_error_response(id, "lang.recompute", error),
+    }
+}
+
+/// Maps a [`TracksError`] to contracts/control-protocol.md's closed
+/// `error.code` set for `lang.override`/`lang.recompute` -- the same
+/// "least-wrong existing code, honest message" policy [`player_error_response`]
+/// and [`queue_error_response`] already use: this set predates a dedicated
+/// code for a missing catalogue row or an internal storage/decode failure.
+fn tracks_error_response(id: u64, context: &str, error: TracksError) -> Response {
+    let code = match &error {
+        TracksError::NotFound(_) => ErrorCode::NotFound,
+        _ => ErrorCode::DaemonBusy,
+    };
+    if matches!(code, ErrorCode::DaemonBusy) {
+        tracing::error!(%error, context, "lang command failed on an internal error");
+    } else {
+        tracing::warn!(%error, context, "lang command rejected");
     }
     Response::err(
         id,
