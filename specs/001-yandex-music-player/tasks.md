@@ -136,10 +136,10 @@
 
 ## Phase 9: Polish & Cross-Cutting
 
-- [ ] T043 [P] Run quickstart.md end to end on the owner's machine; record SC-001..SC-006 values in `specs/001-yandex-music-player/quickstart.md` under "Measured"
-- [ ] T044 [P] Write `README.md` usage (install, sync, CLI table from contracts/cli.md, MCP install, privacy statement FR-026/027)
-- [ ] T045 Clippy clean-up to `-D warnings` across the workspace and `cargo fmt`; proof: CI green on main
-- [ ] T046 [P] Add `lune status --json` schema test `crates/aurlune-cli/tests/status_json.rs` so MCP `status` and CLI stay in sync with contracts
+- [X] T043 [P] Run quickstart.md end to end on the owner's machine; record SC-001..SC-006 values in `specs/001-yandex-music-player/quickstart.md` under "Measured"
+- [X] T044 [P] Write `README.md` usage (install, sync, CLI table from contracts/cli.md, MCP install, privacy statement FR-026/027)
+- [X] T045 Clippy clean-up to `-D warnings` across the workspace and `cargo fmt`; proof: CI green on main
+- [X] T046 [P] Add `lune status --json` schema test `crates/aurlune-cli/tests/status_json.rs` so MCP `status` and CLI stay in sync with contracts
 
 ---
 
