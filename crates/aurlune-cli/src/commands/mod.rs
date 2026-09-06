@@ -1,0 +1,11 @@
+pub mod daemon;
+pub mod filter;
+pub mod history;
+pub mod lang;
+pub mod like;
+pub mod mcp;
+pub mod play;
+pub mod queue;
+pub mod search;
+pub mod status;
+pub mod sync;

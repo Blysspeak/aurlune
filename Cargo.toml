@@ -16,3 +16,37 @@ repository = "https://github.com/Blysspeak/aurlune"
 
 [workspace.dependencies]
 aurlune-core = { path = "crates/aurlune-core" }
+
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "migrate", "chrono"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "query"] }
+md-5 = "0.10"
+quick-xml = { version = "0.37", features = ["serialize"] }
+clap = { version = "4.6", features = ["derive"] }
+ratatui = "0.30"
+crossterm = "0.29"
+mpris-server = { version = "0.10", features = ["tokio"] }
+notify-rust = "4.18"
+rmcp = { version = "3.2", features = ["server", "macros", "transport-io"] }
+# T040: JsonSchema for aurlune-mcp's tool input structs (rmcp's own
+# "server" feature already pulls this in for rmcp itself, but a downstream
+# crate needs its own direct dependency to derive against it -- Cargo does
+# not expose transitive deps as externs).
+schemars = "1.2"
+dirs = "6"
+futures = "0.3"
+# Already resolved transitively (tokio's dependency tree) at 1.1.4; used
+# directly by aurlune-daemon for the single-instance `daemon.lock` flock
+# (research.md R6 / R12 named "fs2 or rustix" as the candidate).
+rustix = { version = "1", features = ["fs"] }
+
+# dev-only
+tempfile = "3"
+wiremock = "0.6"

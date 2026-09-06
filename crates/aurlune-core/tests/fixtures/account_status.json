@@ -1,0 +1,43 @@
+{
+  "result": {
+    "account": {
+      "uid": 123456789,
+      "region": 225,
+      "regionCode": "ru",
+      "serviceAvailable": true,
+      "hostedUser": false,
+      "child": false,
+      "nonOwnerFamilyMember": false
+    },
+    "permissions": {
+      "values": [
+        "landing-play",
+        "feed-play",
+        "radio-play",
+        "mix-play",
+        "library-cache",
+        "library-play",
+        "high-quality",
+        "background-play",
+        "play-full-tracks"
+      ],
+      "default": [
+        "landing-play",
+        "feed-play",
+        "radio-play",
+        "mix-play"
+      ]
+    },
+    "subscription": {
+      "hadAnySubscription": true,
+      "canStartTrial": false
+    },
+    "plus": {
+      "hasPlus": true,
+      "isTutorialCompleted": true
+    },
+    "hasOptions": [
+      "bookmate"
+    ]
+  }
+}

@@ -77,7 +77,7 @@ Derived: `effective_lang = COALESCE(lang_override, lang_class)`. Filter "non-Rus
 | error | TEXT | |
 
 ## settings (key/value)
-`collection_root` (/Музыка), `budget_bytes` (25 GiB), `sync_hour_local` (4), `notifications` (1), `autostart_idle_minutes` (30), `quality` (aac192), `lang_rule_version`.
+`collection_root` (XDG music directory via `dirs::audio_dir()`, `~/Музыка` on this machine; fallback `$HOME/Музыка`), `budget_bytes` (25 GiB), `sync_hour_local` (4), `notifications` (1), `autostart_idle_minutes` (30), `quality` (aac192), `lang_rule_version`.
 
 ## Invariants
 - `SUM(size_bytes) <= budget_bytes` after every write; the check happens before download using the download-info size when available, else the running total plus 8 MB.

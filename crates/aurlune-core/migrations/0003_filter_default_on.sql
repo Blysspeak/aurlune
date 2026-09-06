@@ -1,0 +1,17 @@
+-- FR-014 requires the non-Russian-only filter to be on by default. The
+-- `player_state` table's `filter_non_russian` column CHECK/DEFAULT set in
+-- 0001_init.sql is DEFAULT 0, and `sqlx` checksums already-applied
+-- migrations, so 0001 cannot be edited to flip that default -- and even if
+-- it could, a column DEFAULT only applies to a fresh INSERT, and
+-- 0001_init.sql's own `INSERT INTO player_state (id) VALUES (1)` already
+-- ran once, long before this migration exists, so a new default would never
+-- be consulted again on an existing database.
+--
+-- This migration flips the flag on exactly once, for every database that
+-- reaches it: a fresh install lands here with the row still at its 0001
+-- default (0), and an existing install lands here with whatever the owner
+-- last set. Both are set to 1 by this single run. A database that upgrades
+-- through this migration a second time cannot happen (sqlx applies each
+-- migration exactly once), so an owner who explicitly turns the filter back
+-- off after upgrading is not re-flipped by this file.
+UPDATE player_state SET filter_non_russian = 1 WHERE id = 1;

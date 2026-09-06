@@ -1,0 +1,36 @@
+{
+  "result": [
+    {
+      "codec": "aac",
+      "gain": false,
+      "preview": false,
+      "downloadInfoUrl": "https://storage.mds.yandex.net/file-download-info/00000_00000000.000000000.0.108088677/aac192?sign=0000000000000000000000000000000000000000000000000000000000000000&ts=00000000",
+      "direct": false,
+      "bitrateInKbps": 192
+    },
+    {
+      "codec": "aac",
+      "gain": false,
+      "preview": false,
+      "downloadInfoUrl": "https://storage.mds.yandex.net/file-download-info/00000_00000000.000000000.0.108088677/aac128?sign=0000000000000000000000000000000000000000000000000000000000000001&ts=00000000",
+      "direct": false,
+      "bitrateInKbps": 128
+    },
+    {
+      "codec": "mp3",
+      "gain": false,
+      "preview": false,
+      "downloadInfoUrl": "https://storage.mds.yandex.net/file-download-info/750149_21e89e70.211735436.17.108088677/320?sign=565d51a748b83e2bdb715f5384a28d2ca2f2109ae65fbc963823bc0484dfa1eb&ts=6a9c7e93",
+      "direct": false,
+      "bitrateInKbps": 320
+    },
+    {
+      "codec": "mp3",
+      "gain": false,
+      "preview": false,
+      "downloadInfoUrl": "https://storage.mds.yandex.net/file-download-info/34650_21e89e70.211735436.1.108088677/2?sign=2fe67596f56c89331c5d6c50f286d37ed5c8ac0e0563190a32bc79eebfcf4e7e&ts=6a9c7e93",
+      "direct": false,
+      "bitrateInKbps": 192
+    }
+  ]
+}

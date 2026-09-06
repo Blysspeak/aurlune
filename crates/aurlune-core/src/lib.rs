@@ -1,14 +1,13 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! aurlune-core: catalogue, Yandex client, sync engine, protocol types; no desktop I/O.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod catalogue;
+pub mod config;
+pub mod lang;
+pub mod paths;
+pub mod protocol;
+pub mod select;
+pub mod sync;
+pub mod yandex;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+#[cfg(feature = "client")]
+pub mod client;

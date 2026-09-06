@@ -220,7 +220,7 @@ Journal and privacy
 
 ## Assumptions
 
-- Single user, single machine: Arch Linux with KDE Plasma on Wayland; one collection root, `/Музыка`, already created and writable by the user.
+- Single user, single machine: Arch Linux with KDE Plasma on Wayland; one collection root, the XDG music directory (`~/Музыка`), created and writable by the user.
 - The Yandex Music subscription (Plus) stays active; the token in `~/.config/ym/token` is refreshed by the user when it expires.
 - "Russian-language" is decided from Yandex metadata only (Cyrillic in title, artist or album; rus* genres such as rusrap, ruspop, rusrock; lyrics language when provided), never from audio; the user can override per track. The owner delegated the exact rule to implementation.
 - The nightly sync hour defaults to 04:00 local time.
