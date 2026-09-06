@@ -25,6 +25,7 @@ use clap::{Parser, Subcommand};
 use commands::daemon::DaemonCommand;
 use commands::filter::FilterCommand;
 use commands::lang::LangCommand;
+use commands::mcp::McpCommand;
 use commands::queue::QueueCommand;
 
 /// Global flags apply to every subcommand (contracts/cli.md: "Global
@@ -124,6 +125,12 @@ enum SubCommand {
     },
     /// Full-screen `ratatui` app: now-playing, queue, search.
     Tui,
+    /// Register `aurlune-mcp` with Claude Code (writes `~/.claude.json`,
+    /// or prints the `claude mcp add` line if that file does not exist).
+    Mcp {
+        #[command(subcommand)]
+        action: McpCommand,
+    },
 }
 
 #[tokio::main]
@@ -158,5 +165,6 @@ async fn main() -> ExitCode {
         SubCommand::Unlike { id } => commands::like::unlike(socket_path, cli.json, id).await,
         SubCommand::History { limit } => commands::history::run(socket_path, cli.json, limit).await,
         SubCommand::Tui => tui::run(socket_path).await,
+        SubCommand::Mcp { action } => commands::mcp::run(action),
     }
 }

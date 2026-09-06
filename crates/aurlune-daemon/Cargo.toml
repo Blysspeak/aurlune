@@ -38,3 +38,9 @@ tempfile = { workspace = true }
 aurlune-core = { workspace = true, features = ["client"] }
 wiremock = { workspace = true }
 futures = { workspace = true }
+# T042 (scheduler.rs) unit tests feed `next_run_at` real IANA DST
+# transitions (`Europe::Berlin`) instead of mutating the process' `TZ`
+# env var (racy across parallel tests, and `unsafe` since edition 2024).
+# Not a runtime dependency: production only ever schedules against
+# `chrono::Local`.
+chrono-tz = "0.10"

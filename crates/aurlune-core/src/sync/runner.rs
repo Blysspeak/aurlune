@@ -176,6 +176,42 @@ pub enum RunnerError {
     Storage(#[source] sqlx::Error),
 }
 
+/// Result of [`SyncRunner::download_track`]: an ad-hoc, single-track fetch
+/// outside a full sync pass (control-protocol `download`, T039). Mirrors
+/// [`crate::sync::downloader::DownloadOutcome`] shape-for-shape but folds
+/// in the catalogue upsert step above it, since the caller
+/// (`aurlune-daemon`'s `control.rs`) only ever wants the resulting
+/// [`TrackRow`] plus the byte count, not the two-step raw-metadata /
+/// raw-download pipeline [`SyncRunner::download_new_tracks`] walks
+/// internally for a whole batch.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DownloadTrackOutcome {
+    Downloaded {
+        track: Box<TrackRow>,
+        size_bytes: u64,
+    },
+    OverBudget {
+        need: u64,
+        free: u64,
+    },
+}
+
+/// Everything that can go wrong servicing one [`SyncRunner::download_track`]
+/// call.
+#[derive(Debug, Error)]
+pub enum DownloadTrackError {
+    #[error("yandex request failed: {0}")]
+    Client(#[from] ClientError),
+    #[error("yandex returned no metadata for track {0}")]
+    MetadataNotFound(i64),
+    #[error("catalogue error: {0}")]
+    Tracks(#[from] TracksError),
+    #[error("could not resolve a direct download url: {0}")]
+    Resolve(String),
+    #[error("download failed: {0}")]
+    Downloader(#[from] DownloaderError),
+}
+
 /// Tally kept while a run is in progress; folded into the `sync_runs`
 /// `UPDATE` and the returned [`SyncRun`] once the run finishes. A small
 /// struct rather than four loose locals passed around, so the storage
@@ -294,6 +330,73 @@ impl SyncRunner {
     /// [`Self::likes_http`] above.
     pub async fn search(&self, text: &str, limit: u32) -> Result<Vec<FullTrack>, ClientError> {
         search::search_tracks(&self.yandex, text, limit).await
+    }
+
+    /// Fetches, catalogues and downloads exactly one track outside a sync
+    /// pass, for control-protocol `download` (T039: "by id or query,
+    /// `source='claude'`, never liked"). Walks the same
+    /// metadata/download-info/XML-ticket/budgeted-fetch chain
+    /// [`Self::run`] walks for a whole batch, but for a single
+    /// `(track_id, album_id)` pair the caller already resolved (from an
+    /// explicit id, or the first hit of its own `Self::search` call for a
+    /// free-text query).
+    ///
+    /// `liked` is computed here, not taken as a parameter: a `track_id`
+    /// already in the catalogue keeps its own current `liked` flag --
+    /// `download` must never flip an already-liked, already-synced track
+    /// back to unliked just because someone asked to (re)fetch its file by
+    /// id. Only a genuinely new row starts `liked = false`
+    /// (data-model.md: "Claude-added: downloaded from the start, liked=0
+    /// until an explicit like"). `source` needs no equivalent guard:
+    /// `tracks::upsert`'s own `ON CONFLICT` clause never rewrites `source`
+    /// on an existing row, only on first insert, so passing
+    /// `TrackSource::Claude` unconditionally is safe.
+    pub async fn download_track(
+        &self,
+        track_id: i64,
+        album_id: i64,
+        source: TrackSource,
+    ) -> Result<DownloadTrackOutcome, DownloadTrackError> {
+        let short = ShortTrack {
+            id: track_id,
+            album_id,
+            timestamp: None,
+        };
+        let raw_tracks = self
+            .fetch_full_tracks_raw(std::slice::from_ref(&short))
+            .await?;
+        let raw = raw_tracks
+            .into_iter()
+            .next()
+            .ok_or(DownloadTrackError::MetadataNotFound(track_id))?;
+
+        let liked = tracks::by_id(&self.pool, track_id)
+            .await?
+            .map(|existing| existing.liked)
+            .unwrap_or(false);
+
+        let now = Utc::now();
+        let row = tracks::upsert(&self.pool, &raw, source, liked, now).await?;
+        let track_number = extract_track_number(&raw);
+        let item = self
+            .build_download_item(&short, &row, track_number)
+            .await
+            .map_err(DownloadTrackError::Resolve)?;
+
+        match self.downloader.fetch_one(&item, now).await? {
+            DownloadOutcome::Downloaded { size_bytes, .. } => {
+                let updated = tracks::by_id(&self.pool, track_id)
+                    .await?
+                    .ok_or(DownloadTrackError::MetadataNotFound(track_id))?;
+                Ok(DownloadTrackOutcome::Downloaded {
+                    track: Box::new(updated),
+                    size_bytes,
+                })
+            }
+            DownloadOutcome::OverBudget { need, free } => {
+                Ok(DownloadTrackOutcome::OverBudget { need, free })
+            }
+        }
     }
 
     /// Runs one full sync pass and records it as a `sync_runs` row. See

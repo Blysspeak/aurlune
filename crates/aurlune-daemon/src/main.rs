@@ -13,6 +13,7 @@ use aurluned::DaemonConfig;
 use aurluned::mpv::Mpv;
 use aurluned::notify::DesktopNotifier;
 use aurluned::player::Player;
+use aurluned::scheduler::Scheduler;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -47,6 +48,10 @@ async fn main() -> anyhow::Result<()> {
     let notifier = Box::new(DesktopNotifier::new(notifications_enabled));
     let player = Player::start(pool.clone(), mpv, notifier).await?;
     player.spawn_event_loop();
+
+    // T042: nightly sync, re-armed after every run against the system
+    // clock -- `scheduler.rs`'s own doc has the full FR-003 rationale.
+    Scheduler::new(pool.clone(), Arc::clone(&sync_runner)).spawn();
 
     aurluned::serve(DaemonConfig {
         socket_path,

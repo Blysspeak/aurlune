@@ -23,9 +23,23 @@
 //! `catalogue::tracks::mark_unliked`, plus a live `yandex::likes::like`/
 //! `unlike` call built from the new `SyncRunner::account_uid`/
 //! `likes_http` -- both fall back to a queued `pending_likes` row, never a
-//! failed response, per FR-017; see [`like_response`]'s doc). Every other
-//! `Command` variant is wire-valid (protocol.rs already parses it) but
-//! this build cannot service it yet, so dispatch answers those with a
+//! failed response, per FR-017; see [`like_response`]'s doc). T037 adds
+//! `history` (a `play_events` join against `tracks`, same one-row-at-a-
+//! time join `queue_items` already uses, newest-first; see
+//! [`history_items`]'s doc) -- `tests/journal_sources.rs` is the
+//! companion proof that every `play_events.source` string this build can
+//! produce (`cli`/`media-key`/`mpris`/`mcp:<session>`/`auto`) actually
+//! lands in the table `history` reads from. T039 adds `facets`/`profile`
+//! (thin forwards onto `aurlune-core`'s new `select::facets`/`select::profile`),
+//! `feedback.add` (onto `catalogue::feedback::add`) and `download` (by id or
+//! a free-text Yandex query, via the new `SyncRunner::download_track`; see
+//! [`download_response`]'s doc for the `source='claude'`/never-liked rule
+//! and the `over_budget` mapping), plus `can_autostart` on `state`'s own
+//! response body (see [`can_autostart`]'s doc) -- `tests/mcp_etiquette.rs`
+//! is the shared-daemon proof that a second MCP session's `state` read
+//! sees `can_autostart false` while another session is playing. Every
+//! other `Command` variant is wire-valid (protocol.rs already parses it)
+//! but this build cannot service it yet, so dispatch answers those with a
 //! single, honest placeholder error rather than refusing to compile or
 //! panicking on an unmatched arm -- see [`dispatch`]'s doc.
 //!
@@ -43,7 +57,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use mpris_server::PlaybackStatus;
 use rustix::fs::FlockOperation;
 use rustix::io::Errno;
@@ -55,13 +69,18 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 
+use aurlune_core::catalogue::feedback::{self, FeedbackRow};
 use aurlune_core::catalogue::tracks::{self, TrackRow, TracksError};
 use aurlune_core::lang;
 use aurlune_core::protocol::{
-    ClientKind, Command, ErrorCode, ErrorPayload, Event, EventKind, LangOverrideArgs, LikeArgs,
-    Request, Response, SearchArgs, Track,
+    ClientKind, Command, DownloadArgs, ErrorCode, ErrorPayload, Event, EventKind, FacetsArgs,
+    FeedbackAddArgs, HistoryArgs, LangOverrideArgs, LikeArgs, ProfileArgs, Request, Response,
+    SearchArgs, Track, TrackSource,
 };
-use aurlune_core::sync::runner::{SyncOutcome, SyncProgress, SyncRunner, Trigger};
+use aurlune_core::select::{self, SelectError};
+use aurlune_core::sync::runner::{
+    DownloadTrackError, DownloadTrackOutcome, SyncOutcome, SyncProgress, SyncRunner, Trigger,
+};
 use aurlune_core::yandex::client::ClientError;
 use aurlune_core::yandex::likes::{self, RemoteOutcome};
 use aurlune_core::yandex::models::FullTrack;
@@ -416,6 +435,13 @@ async fn dispatch(request: &Request, state: &Arc<AppState>) -> Response {
         Command::SearchYandex(args) => search_yandex_response(request.id, args, state).await,
         Command::Like(args) => like_response(request.id, args, true, state).await,
         Command::Unlike(args) => like_response(request.id, args, false, state).await,
+        Command::History(args) => history_response(request.id, args, &state.pool).await,
+        Command::Facets(args) => facets_response(request.id, args, &state.pool).await,
+        Command::Profile(args) => profile_response(request.id, args, &state.pool).await,
+        Command::FeedbackAdd(args) => {
+            feedback_add_response(request.id, args, &request.client.to_string(), &state.pool).await
+        }
+        Command::Download(args) => download_response(request.id, args, state).await,
         _ => not_implemented_response(request.id),
     };
 
@@ -425,15 +451,17 @@ async fn dispatch(request: &Request, state: &Arc<AppState>) -> Response {
     response
 }
 
-/// Every `Command` this build has not wired yet (download/facets/profile/
-/// history/feedback -- Phase 6/8 per tasks.md; `filter.set`/`lang.override`/
-/// `lang.recompute` landed in T030, `search`/`search.yandex`/`like`/
-/// `unlike` in T034). The closed `ErrorCode` set
+/// A safety net, not a real code path: after T039 every `Command` variant
+/// that can actually reach [`dispatch`]'s match has its own arm
+/// (`Command::Subscribe` never does -- it is intercepted one layer up, see
+/// its own handling before `dispatch` is even called). Kept as the
+/// `match`'s fallback anyway so a future protocol variant that lands here
+/// before its own daemon-side wiring fails honestly instead of refusing to
+/// compile or panicking on an unmatched arm. The closed `ErrorCode` set
 /// (contracts/control-protocol.md's `Errors:` line) has no dedicated
-/// "not implemented" code; `bad_args` is
-/// the least-wrong existing one for "this daemon build cannot service this
-/// request", named honestly in the message rather than silently reused as
-/// if it meant something else.
+/// "not implemented" code; `bad_args` is the least-wrong existing one for
+/// "this daemon build cannot service this request", named honestly in the
+/// message rather than silently reused as if it meant something else.
 fn not_implemented_response(id: u64) -> Response {
     Response::err(
         id,
@@ -608,22 +636,35 @@ async fn state_response(id: u64, state: &Arc<AppState>) -> Response {
 }
 
 /// Builds `{status, track, position_ms, duration_ms, started_by,
-/// filter_non_russian, queue_len, volume}`: [`Player::snapshot`] for the
-/// in-memory half (status/track/position/volume), one `player_state` row
-/// for `started_by`/`filter_non_russian` (persisted by every
-/// `Player::persist` call, so this is never stale by more than the command
-/// that just ran), and `COUNT(*)` on `queue`.
+/// filter_non_russian, queue_len, volume, can_autostart}`:
+/// [`Player::snapshot`] for the in-memory half (status/track/position/
+/// volume), one `player_state` row for `started_by`/`filter_non_russian`/
+/// `paused_at` (persisted by every `Player::persist` call, so this is
+/// never stale by more than the command that just ran), `COUNT(*)` on
+/// `queue`, and `can_autostart` (mcp-tools.md `player_state`; T039) folded
+/// in from those same two pieces plus `settings.autostart_idle_minutes` --
+/// see [`can_autostart`]'s own doc for the exact rule.
 async fn state_data(state: &Arc<AppState>) -> Result<Value, sqlx::Error> {
     let snapshot = state.player.snapshot().await;
 
-    let row = sqlx::query("SELECT started_by, filter_non_russian FROM player_state WHERE id = 1")
-        .fetch_one(&state.pool)
-        .await?;
+    let row = sqlx::query(
+        "SELECT started_by, filter_non_russian, paused_at FROM player_state WHERE id = 1",
+    )
+    .fetch_one(&state.pool)
+    .await?;
     let started_by: Option<String> = row.try_get("started_by")?;
     let filter_non_russian = row.try_get::<i64, _>("filter_non_russian")? != 0;
+    let paused_at: Option<String> = row.try_get("paused_at")?;
     let queue_len: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM queue")
         .fetch_one(&state.pool)
         .await?;
+
+    let idle_minutes = aurlune_core::catalogue::settings::get_autostart_idle_minutes(&state.pool)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "state: reading settings.autostart_idle_minutes failed");
+            aurlune_core::catalogue::settings::DEFAULT_AUTOSTART_IDLE_MINUTES
+        });
 
     let duration_ms = snapshot
         .track
@@ -639,6 +680,7 @@ async fn state_data(state: &Arc<AppState>) -> Result<Value, sqlx::Error> {
         "started_by": started_by.unwrap_or_else(|| "auto".to_string()),
         "filter_non_russian": filter_non_russian,
         "queue_len": queue_len,
+        "can_autostart": can_autostart(snapshot.status, paused_at.as_deref(), idle_minutes),
         "volume": snapshot.volume,
     }))
 }
@@ -648,6 +690,36 @@ fn playback_status_label(status: PlaybackStatus) -> &'static str {
         PlaybackStatus::Playing => "playing",
         PlaybackStatus::Paused => "paused",
         PlaybackStatus::Stopped => "stopped",
+    }
+}
+
+/// mcp-tools.md `player_state`: "`can_autostart` (true only when stopped,
+/// or paused longer than idle minutes)" -- the etiquette guard a second
+/// MCP session's `player_state` read relies on before it may start
+/// playback unasked (contracts/mcp-tools.md: "Autonomous start is allowed
+/// only when `can_autostart` is true"). `playing` is never autostart-
+/// eligible no matter how long it has run; `stopped` always is; `paused`
+/// becomes eligible once `paused_at` is older than `idle_minutes`. A
+/// `paused` row with no `paused_at`, or one that fails to parse as RFC
+/// 3339 (every `paused_at` this daemon writes is `DateTime<Utc>::
+/// to_rfc3339()` -- see `player.rs`'s `persist` -- so a parse failure only
+/// means corrupt/foreign data), degrades to `false`: fail closed, since
+/// the whole point of this flag is to stop a second session from
+/// interrupting a human who might still be at the keyboard.
+fn can_autostart(status: PlaybackStatus, paused_at: Option<&str>, idle_minutes: u32) -> bool {
+    match status {
+        PlaybackStatus::Stopped => true,
+        PlaybackStatus::Playing => false,
+        PlaybackStatus::Paused => {
+            let Some(paused_at) = paused_at else {
+                return false;
+            };
+            let Ok(paused_at) = DateTime::parse_from_rfc3339(paused_at) else {
+                return false;
+            };
+            let idle_since = Utc::now() - paused_at.with_timezone(&Utc);
+            idle_since > Duration::minutes(i64::from(idle_minutes))
+        }
     }
 }
 
@@ -1067,6 +1139,401 @@ fn remote_outcome_label(outcome: RemoteOutcome) -> &'static str {
     match outcome {
         RemoteOutcome::Ok => "ok",
         RemoteOutcome::Pending => "pending",
+    }
+}
+
+/// `history`'s row count when `limit` is omitted -- contracts/control-
+/// protocol.md leaves it unset with no stated default. Matches
+/// `DEFAULT_SEARCH_LIMIT`'s own role: a generous-but-bounded answer for an
+/// interactive `lune history` call, not a paging API.
+const DEFAULT_HISTORY_LIMIT: u32 = 50;
+
+/// Failure serving a `history` command.
+#[derive(Debug, Error)]
+enum HistoryError {
+    #[error("catalogue storage error: {0}")]
+    Storage(#[from] sqlx::Error),
+    #[error("catalogue error: {0}")]
+    Tracks(#[from] TracksError),
+}
+
+fn history_error_response(id: u64, error: HistoryError) -> Response {
+    tracing::error!(%error, "history failed");
+    Response::err(
+        id,
+        ErrorPayload {
+            code: ErrorCode::DaemonBusy,
+            message: format!("history: {error}"),
+            need: None,
+            free: None,
+        },
+    )
+}
+
+/// `history {limit?, since?}` -> `{items: [play_event_with_track]}`
+/// (contracts/control-protocol.md). This is the read side of the journal
+/// T037's own job names -- confirming every `play_events.source` string
+/// (`cli` / `media-key` / `mpris` / `mcp:<session>` / `auto`) actually
+/// reaches this table is `tests/journal_sources.rs`'s job, not this
+/// function's; this function only has to surface whatever is already
+/// there.
+async fn history_response(id: u64, args: &HistoryArgs, pool: &SqlitePool) -> Response {
+    let limit = args.limit.unwrap_or(DEFAULT_HISTORY_LIMIT);
+    match history_items(pool, limit, args.since.as_deref()).await {
+        Ok(items) => Response::ok(id, json!({ "items": items })),
+        Err(error) => history_error_response(id, error),
+    }
+}
+
+/// One raw `play_events` row, before it is known whether `track_id` still
+/// resolves in `tracks`.
+struct HistoryRow {
+    id: i64,
+    track_id: i64,
+    started_at: String,
+    ended_at: Option<String>,
+    outcome: Option<String>,
+    elapsed_ms: Option<i64>,
+    source: String,
+}
+
+/// Newest-`started_at`-first (unlike `queue`, which is FIFO by
+/// `position`, "history" reads naturally with the most recent play on
+/// top), optionally filtered to `started_at >= since`. Every
+/// `started_at` this daemon writes is `DateTime<Utc>::to_rfc3339()`,
+/// whose fixed-width, zero-padded format sorts identically to
+/// chronological order under a plain text `>=`, so `since` never needs
+/// parsing on either side -- a malformed `since` string just matches
+/// nothing rather than erroring.
+async fn fetch_history_rows(
+    pool: &SqlitePool,
+    limit: u32,
+    since: Option<&str>,
+) -> Result<Vec<HistoryRow>, sqlx::Error> {
+    let raw_rows = match since {
+        Some(since) => {
+            sqlx::query(
+                "SELECT id, track_id, started_at, ended_at, outcome, elapsed_ms, source \
+                 FROM play_events WHERE started_at >= ? \
+                 ORDER BY started_at DESC, id DESC LIMIT ?",
+            )
+            .bind(since)
+            .bind(i64::from(limit))
+            .fetch_all(pool)
+            .await?
+        }
+        None => {
+            sqlx::query(
+                "SELECT id, track_id, started_at, ended_at, outcome, elapsed_ms, source \
+                 FROM play_events ORDER BY started_at DESC, id DESC LIMIT ?",
+            )
+            .bind(i64::from(limit))
+            .fetch_all(pool)
+            .await?
+        }
+    };
+
+    raw_rows
+        .into_iter()
+        .map(|row| {
+            Ok(HistoryRow {
+                id: row.try_get("id")?,
+                track_id: row.try_get("track_id")?,
+                started_at: row.try_get("started_at")?,
+                ended_at: row.try_get("ended_at")?,
+                outcome: row.try_get("outcome")?,
+                elapsed_ms: row.try_get("elapsed_ms")?,
+                source: row.try_get("source")?,
+            })
+        })
+        .collect()
+}
+
+/// One `play_event_with_track` per row, joined against `tracks` one row
+/// at a time -- the same one-row-at-a-time approach `queue_items` uses
+/// against the same table, and for the same reason (a declared, not
+/// enforced, foreign key). A row whose `track_id` no longer resolves is
+/// skipped rather than failing the whole page.
+async fn history_items(
+    pool: &SqlitePool,
+    limit: u32,
+    since: Option<&str>,
+) -> Result<Vec<Value>, HistoryError> {
+    let rows = fetch_history_rows(pool, limit, since).await?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(track) = tracks::by_id(pool, row.track_id).await? else {
+            continue;
+        };
+        items.push(json!({
+            "id": row.id,
+            "track_id": row.track_id,
+            "started_at": row.started_at,
+            "ended_at": row.ended_at,
+            "outcome": row.outcome,
+            "elapsed_ms": row.elapsed_ms,
+            "source": row.source,
+            "track": track_row_to_track(&track),
+        }));
+    }
+    Ok(items)
+}
+
+/// `facets {genre?, lang?, has_lyrics?, decade?, artist?, min_ms?, max_ms?,
+/// exclude_recent_hours?, limit?}` -> `{items, facet_counts}`
+/// (contracts/control-protocol.md), a thin forward onto
+/// `aurlune-core::select::facets` (T038) -- every filter and the
+/// candidate/counts shape live there, not in this daemon.
+async fn facets_response(id: u64, args: &FacetsArgs, pool: &SqlitePool) -> Response {
+    match select::facets(pool, args).await {
+        Ok(result) => Response::ok(id, json!(result)),
+        Err(error) => select_error_response(id, "facets", error),
+    }
+}
+
+/// `profile {days?}` -> `{genres, artists, decades, recent,
+/// feedback_summary, totals}` (contracts/control-protocol.md), a thin
+/// forward onto `aurlune-core::select::profile` (T038).
+async fn profile_response(id: u64, args: &ProfileArgs, pool: &SqlitePool) -> Response {
+    match select::profile(pool, args.days).await {
+        Ok(result) => Response::ok(id, json!(result)),
+        Err(error) => select_error_response(id, "profile", error),
+    }
+}
+
+/// Maps a [`SelectError`] (`facets`/`profile`'s own failure type) to the
+/// closed `error.code` set: nothing in the set names "a stored value
+/// failed to parse" or "a query failed", so every variant falls to the
+/// same `daemon_busy` policy this file already uses for other internal
+/// storage errors elsewhere (`tracks_error_response`,
+/// `client_error_response`).
+fn select_error_response(id: u64, context: &str, error: SelectError) -> Response {
+    tracing::error!(%error, context, "select command failed on an internal error");
+    Response::err(
+        id,
+        ErrorPayload {
+            code: ErrorCode::DaemonBusy,
+            message: format!("{context}: {error}"),
+            need: None,
+            free: None,
+        },
+    )
+}
+
+/// `feedback.add {track_id?, session_key?, verdict, note?}` -> a
+/// `feedback` row (contracts/control-protocol.md), via
+/// `catalogue::feedback::add` (data-model.md `feedback`). `asked_by` is
+/// `request.client.to_string()` -- the same actor string every other
+/// command in this file threads through verbatim (`like`/`unlike`'s
+/// `remote_like_outcome`, `journal::start`'s `source`).
+async fn feedback_add_response(
+    id: u64,
+    args: &FeedbackAddArgs,
+    asked_by: &str,
+    pool: &SqlitePool,
+) -> Response {
+    match feedback::add(
+        pool,
+        args.track_id,
+        args.session_key.as_deref(),
+        args.verdict,
+        args.note.as_deref(),
+        asked_by,
+        Utc::now(),
+    )
+    .await
+    {
+        Ok(row) => Response::ok(id, feedback_row_to_json(&row)),
+        Err(error) => {
+            tracing::error!(%error, "feedback.add failed on an internal error");
+            Response::err(
+                id,
+                ErrorPayload {
+                    code: ErrorCode::DaemonBusy,
+                    message: format!("feedback.add: {error}"),
+                    need: None,
+                    free: None,
+                },
+            )
+        }
+    }
+}
+
+/// One `catalogue::feedback::FeedbackRow` -> the wire `feedback` row
+/// (contracts/control-protocol.md `feedback.add`'s `data`).
+fn feedback_row_to_json(row: &FeedbackRow) -> Value {
+    json!({
+        "id": row.id,
+        "track_id": row.track_id,
+        "session_key": row.session_key,
+        "verdict": row.verdict,
+        "note": row.note,
+        "asked_by": row.asked_by,
+        "recorded_at": row.recorded_at,
+    })
+}
+
+/// `download {track_id, album_id?}` or `{yandex_query}` -> `{track,
+/// bytes}` (contracts/control-protocol.md), via the new
+/// `SyncRunner::download_track` -- see that method's own doc for the
+/// `source='claude'`/never-forced-liked rule. An over-budget attempt
+/// answers `error.code = "over_budget"` with `need`/`free`
+/// (contracts/control-protocol.md's closed error set already names it;
+/// mcp-tools.md's `download` row and this task's own proof both name this
+/// exact mapping) instead of a success payload.
+async fn download_response(id: u64, args: &DownloadArgs, state: &Arc<AppState>) -> Response {
+    let (track_id, album_id) = match resolve_download_target(id, args, state).await {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+
+    match state
+        .sync_runner
+        .download_track(track_id, album_id, TrackSource::Claude)
+        .await
+    {
+        Ok(DownloadTrackOutcome::Downloaded { track, size_bytes }) => Response::ok(
+            id,
+            json!({
+                "track": track_row_to_track(&track),
+                "bytes": size_bytes,
+            }),
+        ),
+        Ok(DownloadTrackOutcome::OverBudget { need, free }) => Response::err(
+            id,
+            ErrorPayload {
+                code: ErrorCode::OverBudget,
+                message: "download refused: over the disk budget".to_string(),
+                need: Some(need),
+                free: Some(free),
+            },
+        ),
+        Err(error) => download_error_response(id, error),
+    }
+}
+
+/// Resolves `download`'s two argument shapes into a concrete `(track_id,
+/// album_id)` pair. `ById` uses its own `album_id` when given, else the
+/// catalogue's own pairing for that id if it is already known there, else
+/// `0` (data-model.md: "0 if unknown" -- the same fallback `ShortTrack`
+/// itself uses for a missing `albumId`). `ByQuery` resolves via
+/// `search.yandex`'s own `SyncRunner::search` and takes the first hit --
+/// the same "first result wins" policy contracts/cli.md's `y:<id>:<album>`
+/// short id already assumes for a Yandex search result.
+async fn resolve_download_target(
+    id: u64,
+    args: &DownloadArgs,
+    state: &Arc<AppState>,
+) -> Result<(i64, i64), Response> {
+    match args {
+        DownloadArgs::ById { track_id, album_id } => {
+            let album_id = match album_id {
+                Some(album_id) => *album_id,
+                None => tracks::by_id(&state.pool, *track_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|row| row.album_id)
+                    .unwrap_or(0),
+            };
+            Ok((*track_id, album_id))
+        }
+        DownloadArgs::ByQuery { yandex_query } => {
+            match state.sync_runner.search(yandex_query, 1).await {
+                Ok(results) => match results.first() {
+                    Some(track) => {
+                        let album_id = track.albums.first().map(|album| album.id).unwrap_or(0);
+                        Ok((track.id, album_id))
+                    }
+                    None => Err(Response::err(
+                        id,
+                        ErrorPayload {
+                            code: ErrorCode::NotFound,
+                            message: format!("no Yandex search results for {yandex_query:?}"),
+                            need: None,
+                            free: None,
+                        },
+                    )),
+                },
+                Err(error) => Err(client_error_response(id, "download", error)),
+            }
+        }
+    }
+}
+
+/// Maps a [`DownloadTrackError`] to the closed `error.code` set.
+/// `Client(ClientError)` reuses [`client_error_response`] verbatim (the
+/// same failure type `search.yandex` already maps); `MetadataNotFound` and
+/// a catalogue `NotFound` both mean "no such track" (`not_found`);
+/// everything else (a resolve-to-direct-url failure, a downloader I/O/
+/// storage failure) is an internal problem the closed set has no
+/// dedicated code for, so it falls to `daemon_busy` -- the same
+/// "least-wrong existing code, honest message" policy this file already
+/// uses throughout.
+fn download_error_response(id: u64, error: DownloadTrackError) -> Response {
+    match error {
+        DownloadTrackError::Client(error) => client_error_response(id, "download", error),
+        DownloadTrackError::MetadataNotFound(track_id) => {
+            tracing::warn!(
+                track_id,
+                "download: yandex returned no metadata for this id"
+            );
+            Response::err(
+                id,
+                ErrorPayload {
+                    code: ErrorCode::NotFound,
+                    message: format!("no Yandex metadata for track {track_id}"),
+                    need: None,
+                    free: None,
+                },
+            )
+        }
+        DownloadTrackError::Tracks(TracksError::NotFound(track_id)) => Response::err(
+            id,
+            ErrorPayload {
+                code: ErrorCode::NotFound,
+                message: format!("track {track_id} not found"),
+                need: None,
+                free: None,
+            },
+        ),
+        DownloadTrackError::Tracks(error) => {
+            tracing::error!(%error, "download: catalogue error");
+            Response::err(
+                id,
+                ErrorPayload {
+                    code: ErrorCode::DaemonBusy,
+                    message: format!("download: {error}"),
+                    need: None,
+                    free: None,
+                },
+            )
+        }
+        DownloadTrackError::Resolve(reason) => {
+            tracing::error!(reason, "download: could not resolve a direct download url");
+            Response::err(
+                id,
+                ErrorPayload {
+                    code: ErrorCode::DaemonBusy,
+                    message: format!("download: {reason}"),
+                    need: None,
+                    free: None,
+                },
+            )
+        }
+        DownloadTrackError::Downloader(error) => {
+            tracing::error!(%error, "download: downloader failed");
+            Response::err(
+                id,
+                ErrorPayload {
+                    code: ErrorCode::DaemonBusy,
+                    message: format!("download: {error}"),
+                    need: None,
+                    free: None,
+                },
+            )
+        }
     }
 }
 

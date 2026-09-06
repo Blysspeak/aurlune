@@ -10,6 +10,17 @@ repository.workspace = true
 aurlune-core = { workspace = true, features = ["client"] }
 rmcp = { workspace = true }
 tokio = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+# T040: JsonSchema for the tool input structs in tools.rs -- see the root
+# Cargo.toml's own comment on this same dependency.
+schemars = { workspace = true }
 anyhow = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# T040 test-only: tests/mcp_tools.rs pairs AurluneServer with an in-process
+# rmcp client, which needs rmcp's "client" feature -- dev-dependencies-only
+# so the shipped `aurlune-mcp` binary itself does not gain client-role code.
+rmcp = { workspace = true, features = ["client"] }

@@ -114,7 +114,7 @@
 
 **Independent Test**: play 3, skip 1 → `lune history` shows outcomes
 
-- [ ] T037 [US6] Add `history` command to `crates/aurlune-daemon/src/control.rs` and confirm every source string (cli, media-key, mpris, mcp:<session>, auto) reaches play_events; proof: `tests/journal_sources.rs` drives one action per source and asserts rows; grep test in `crates/aurlune-core/tests/no_scrobble.rs` asserts the Yandex client has no method touching `/play-audio` or `/plays`
+- [X] T037 [US6] Add `history` command to `crates/aurlune-daemon/src/control.rs` and confirm every source string (cli, media-key, mpris, mcp:<session>, auto) reaches play_events; proof: `tests/journal_sources.rs` drives one action per source and asserts rows; grep test in `crates/aurlune-core/tests/no_scrobble.rs` asserts the Yandex client has no method touching `/play-audio` or `/plays`
 
 ---
 
@@ -124,11 +124,11 @@
 
 **Independent Test**: quickstart Claude session: state → facets → queue_add → play within 5 s; second session sees `can_autostart false`
 
-- [ ] T038 [P] [US5] Implement `crates/aurlune-core/src/select.rs`: `facets(query) -> (candidates with play/feedback stats, facet_counts)`, `profile(days)` (genres, artists, decades, recent, feedback summary); proof: unit tests over a seeded catalogue with journal + feedback rows assert counts and exclusion by `exclude_recent_hours`
-- [ ] T039 [US5] Add `facets`, `profile`, `feedback.add`, `download` (by id or query, `source='claude'`, never liked) to `crates/aurlune-daemon/src/control.rs`; `state` gains `started_by` and `can_autostart` (stopped, or paused > `autostart_idle_minutes`); proof: `tests/mcp_etiquette.rs`: start from client `mcp:A`, then `state` from `mcp:B` shows `can_autostart false` and `started_by mcp:A`; download over budget returns `over_budget`
-- [ ] T040 [US5] Implement `crates/aurlune-mcp/src/main.rs` + `tools.rs` with rmcp `#[tool_router(server_handler)]`: the 17 tools from contracts/mcp-tools.md, each a one-call proxy through the core client, `client = "mcp:<AURLUNE_SESSION or name+pid>"`, tool descriptions carrying the etiquette rules verbatim; proof: `tests/mcp_tools.rs` lists tools via an rmcp in-process client and calls `player_state` against the fake socket
-- [ ] T041 [P] [US5] Implement `commands/mcp.rs` (`lune mcp install`: add `mcpServers.aurlune` to `~/.claude.json` idempotently, or print the `claude mcp add aurlune aurlune-mcp` line); proof: unit test on a temp JSON file (absent, present, already installed)
-- [ ] T042 [US5] Implement `crates/aurlune-daemon/src/scheduler.rs`: next `sync_hour_local` via chrono, re-arm after run, skip+log when offline (FR-003); proof: unit test with an injected clock computes the next run across a day boundary and DST; integration: `tests/scheduler_fires.rs` with `sync_hour_local` = now+2 s
+- [X] T038 [P] [US5] Implement `crates/aurlune-core/src/select.rs`: `facets(query) -> (candidates with play/feedback stats, facet_counts)`, `profile(days)` (genres, artists, decades, recent, feedback summary); proof: unit tests over a seeded catalogue with journal + feedback rows assert counts and exclusion by `exclude_recent_hours`
+- [X] T039 [US5] Add `facets`, `profile`, `feedback.add`, `download` (by id or query, `source='claude'`, never liked) to `crates/aurlune-daemon/src/control.rs`; `state` gains `started_by` and `can_autostart` (stopped, or paused > `autostart_idle_minutes`); proof: `tests/mcp_etiquette.rs`: start from client `mcp:A`, then `state` from `mcp:B` shows `can_autostart false` and `started_by mcp:A`; download over budget returns `over_budget`
+- [X] T040 [US5] Implement `crates/aurlune-mcp/src/main.rs` + `tools.rs` with rmcp `#[tool_router(server_handler)]`: the 17 tools from contracts/mcp-tools.md, each a one-call proxy through the core client, `client = "mcp:<AURLUNE_SESSION or name+pid>"`, tool descriptions carrying the etiquette rules verbatim; proof: `tests/mcp_tools.rs` lists tools via an rmcp in-process client and calls `player_state` against the fake socket
+- [X] T041 [P] [US5] Implement `commands/mcp.rs` (`lune mcp install`: add `mcpServers.aurlune` to `~/.claude.json` idempotently, or print the `claude mcp add aurlune aurlune-mcp` line); proof: unit test on a temp JSON file (absent, present, already installed)
+- [X] T042 [US5] Implement `crates/aurlune-daemon/src/scheduler.rs`: next `sync_hour_local` via chrono, re-arm after run, skip+log when offline (FR-003); proof: unit test with an injected clock computes the next run across a day boundary and DST; integration: `tests/scheduler_fires.rs` with `sync_hour_local` = now+2 s
 
 **Checkpoint**: all six stories implemented
 

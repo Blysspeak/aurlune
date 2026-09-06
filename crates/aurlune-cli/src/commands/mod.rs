@@ -3,7 +3,7 @@ pub mod filter;
 pub mod history;
 pub mod lang;
 pub mod like;
-mod mcp;
+pub mod mcp;
 pub mod play;
 pub mod queue;
 pub mod search;

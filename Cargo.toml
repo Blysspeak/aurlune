@@ -35,6 +35,11 @@ crossterm = "0.29"
 mpris-server = { version = "0.10", features = ["tokio"] }
 notify-rust = "4.18"
 rmcp = { version = "3.2", features = ["server", "macros", "transport-io"] }
+# T040: JsonSchema for aurlune-mcp's tool input structs (rmcp's own
+# "server" feature already pulls this in for rmcp itself, but a downstream
+# crate needs its own direct dependency to derive against it -- Cargo does
+# not expose transitive deps as externs).
+schemars = "1.2"
 dirs = "6"
 futures = "0.3"
 # Already resolved transitively (tokio's dependency tree) at 1.1.4; used
