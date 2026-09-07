@@ -342,6 +342,13 @@ async fn spawn_and_connect(socket_path: &Path) -> Result<UnixStream, MpvError> {
 
     let bin = mpv_binary();
     let child = Command::new(&bin)
+        // Skip the user's mpv.conf and any auto-loaded scripts (e.g.
+        // mpv-mpris's mpris.so under /etc/mpv/scripts): this daemon passes
+        // every option it needs explicitly below, and inheriting a
+        // film-oriented config plus its scripts is what registers a second,
+        // half-functional MPRIS service on the session bus and steals the
+        // media keys from aurluned's own org.mpris.MediaPlayer2.aurlune.
+        .arg("--no-config")
         .arg("--idle=yes")
         .arg("--no-video")
         .arg("--no-terminal")
