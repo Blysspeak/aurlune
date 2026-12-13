@@ -36,7 +36,7 @@ async fn main() -> anyhow::Result<()> {
         yandex,
         token,
         collection_root,
-        covers_dir,
+        covers_dir.clone(),
     )?);
 
     // T025: the real player -- a supervised `mpv` session (research.md R2)
@@ -48,6 +48,7 @@ async fn main() -> anyhow::Result<()> {
     let notifications_enabled = settings::get_notifications(&pool).await?;
     let notifier = Box::new(DesktopNotifier::new(notifications_enabled));
     let player = Player::start(pool.clone(), mpv, notifier).await?;
+    player.set_covers_dir(covers_dir);
     player.spawn_event_loop();
 
     // FIX-MPRIS: registers org.mpris.MediaPlayer2.aurlune on the session

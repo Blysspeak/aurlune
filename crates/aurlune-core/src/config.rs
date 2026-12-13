@@ -77,6 +77,13 @@ pub fn covers_dir() -> Result<PathBuf, ConfigError> {
         .ok_or(ConfigError::NoCacheDir)
 }
 
+/// The cached cover of `track_id` inside `covers_dir`: `<track_id>.jpg`.
+/// The one place that names this file, shared by the sync downloader that
+/// writes it and the player that hands it to MPRIS and notifications.
+pub fn cover_file(covers_dir: &Path, track_id: i64) -> PathBuf {
+    covers_dir.join(format!("{track_id}.jpg"))
+}
+
 /// Path to the Yandex Music OAuth token file: `~/.config/ym/token`.
 ///
 /// Deliberately anchored on `HOME` rather than `XDG_CONFIG_HOME`: this is
@@ -222,6 +229,14 @@ mod tests {
         let _env = EnvGuard::set(&[("XDG_CACHE_HOME", cache.path())]);
 
         assert_eq!(covers_dir().unwrap(), cache.path().join("aurlune/covers"));
+    }
+
+    #[test]
+    fn cover_file_is_the_track_id_as_jpg_inside_covers_dir() {
+        assert_eq!(
+            cover_file(Path::new("/cache/aurlune/covers"), 80_958_809),
+            PathBuf::from("/cache/aurlune/covers/80958809.jpg")
+        );
     }
 
     #[test]

@@ -70,8 +70,9 @@
 //!   point in that sequence and break or flake all of them.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
@@ -86,6 +87,7 @@ use tokio::task::JoinHandle;
 use aurlune_core::catalogue::journal::{self, JournalError};
 use aurlune_core::catalogue::settings::{self, SettingsError};
 use aurlune_core::catalogue::tracks::{self, PoolFilter, TrackRow, TracksError};
+use aurlune_core::config;
 use aurlune_core::protocol::{LangClass, Track};
 
 use crate::mpris::{
@@ -167,6 +169,10 @@ pub struct Player {
     /// [`Self::set_desktop`].
     desktop: Mutex<Box<dyn Desktop>>,
     inner: Mutex<PlayerInner>,
+    /// Where the sync downloader caches covers, set once by
+    /// [`Self::set_covers_dir`]. Unset (tests, headless runs) means no
+    /// track carries a cover, exactly as before covers were wired.
+    covers_dir: OnceLock<PathBuf>,
     /// See the module doc's "fire-and-forget" note: lets a `&self`
     /// `PlayerControl` method reach an owned `Arc<Player>` to spawn work
     /// on, without needing one passed in.
@@ -211,6 +217,7 @@ impl Player {
                 filter_non_russian: persisted.filter_non_russian,
                 started_by: persisted.started_by.unwrap_or_else(|| "auto".to_string()),
             }),
+            covers_dir: OnceLock::new(),
             self_weak: weak.clone(),
         }))
     }
@@ -263,6 +270,20 @@ impl Player {
     /// [`Self::start`] parameter.
     pub async fn set_desktop(&self, desktop: Box<dyn Desktop>) {
         *self.desktop.lock().await = desktop;
+    }
+
+    /// Points the player at the cover cache (`config::covers_dir`), so the
+    /// current track's cached cover reaches MPRIS (`mpris:artUrl`), the
+    /// control protocol's `track.cover_path` and the track-change
+    /// notification. Called once from `main.rs`, like [`Self::set_desktop`];
+    /// a second call keeps the first directory.
+    pub fn set_covers_dir(&self, dir: PathBuf) {
+        let _ = self.covers_dir.set(dir);
+    }
+
+    /// The cached cover of `track_id`, when the sync downloader fetched one.
+    fn cover_of(&self, track_id: i64) -> Option<PathBuf> {
+        cached_cover(self.covers_dir.get().map(PathBuf::as_path), track_id)
     }
 
     /// `play {track_id?}`: no id resumes (or reloads a restored-but-never-
@@ -452,7 +473,10 @@ impl Player {
         let inner = self.inner.lock().await;
         PlayerSnapshot {
             status: inner.status,
-            track: inner.current.as_ref().map(track_row_to_protocol),
+            track: inner
+                .current
+                .as_ref()
+                .map(|row| track_row_to_protocol(row, self.cover_of(row.id))),
             position_ms: live_position_ms(&inner),
             volume: inner.volume,
         }
@@ -634,7 +658,7 @@ impl Player {
             track.title.clone(),
             track.artists.join(", "),
             track.album.clone(),
-            None,
+            self.cover_of(track.id),
         );
         let mut notifier = self.notifier.lock().await;
         if let Err(error) = notifier.notify(&notification).await {
@@ -649,7 +673,7 @@ impl Player {
     /// `Playing` and clearing one always lands on `Stopped` (FIX-MPRIS).
     async fn push_track_changed(&self, status: PlaybackStatus, track: Option<&TrackRow>) {
         let metadata = track
-            .map(|track| metadata_for_track(&track_row_to_protocol(track)))
+            .map(|track| metadata_for_track(&track_row_to_protocol(track, self.cover_of(track.id))))
             .unwrap_or_else(no_track_metadata);
         self.push_properties_changed(vec![
             Property::Metadata(metadata),
@@ -962,11 +986,18 @@ fn live_position_ms(inner: &PlayerInner) -> i64 {
     }
 }
 
-/// Maps a catalogue row to the control-protocol `track` DTO. `cover_path`
-/// is always `None` here -- resolving the cached cover file belongs to
-/// whichever task wires that cache into the control protocol, not to this
-/// module.
-fn track_row_to_protocol(row: &TrackRow) -> Track {
+/// `covers_dir/<track_id>.jpg` when that file exists, else `None`: covers
+/// come only from what the sync downloader already cached. Fetching one at
+/// play time would tell Yandex what is being heard (README, FR-026).
+fn cached_cover(covers_dir: Option<&Path>, track_id: i64) -> Option<PathBuf> {
+    let path = config::cover_file(covers_dir?, track_id);
+    path.is_file().then_some(path)
+}
+
+/// Maps a catalogue row to the control-protocol `track` DTO, with `cover`
+/// (see [`cached_cover`]) as `cover_path`. A path that is not UTF-8 cannot
+/// travel as a JSON string or a `file://` URL, so it is dropped.
+fn track_row_to_protocol(row: &TrackRow, cover: Option<PathBuf>) -> Track {
     Track {
         id: row.id,
         album_id: row.album_id,
@@ -982,13 +1013,73 @@ fn track_row_to_protocol(row: &TrackRow) -> Track {
         liked: row.liked,
         source: row.source,
         file_present: row.file_path.is_some(),
-        cover_path: None,
+        cover_path: cover.and_then(|path| path.to_str().map(str::to_owned)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aurlune_core::protocol::TrackSource;
+
+    fn sample_row(id: i64) -> TrackRow {
+        TrackRow {
+            id,
+            album_id: 7,
+            title: "Prayer".to_string(),
+            artists: vec!["Neil Cowley".to_string()],
+            album: None,
+            genre: None,
+            year: None,
+            duration_ms: Some(352_000),
+            explicit: false,
+            has_lyrics: false,
+            lyrics_lang: None,
+            cover_uri: None,
+            lang_class: LangClass::Other,
+            lang_override: None,
+            liked: true,
+            liked_at: None,
+            unliked_at: None,
+            source: TrackSource::Sync,
+            added_at: "2026-12-14T00:00:00Z".to_string(),
+            file_path: Some("/music/prayer.m4a".to_string()),
+            codec: None,
+            bitrate_kbps: None,
+            size_bytes: None,
+            downloaded_at: None,
+        }
+    }
+
+    #[test]
+    fn cached_cover_is_the_downloaded_file_of_that_track() {
+        let covers = tempfile::tempdir().expect("temp covers dir");
+        let file = covers.path().join("80958809.jpg");
+        std::fs::write(&file, b"jpg").expect("write a cover");
+
+        assert_eq!(cached_cover(Some(covers.path()), 80_958_809), Some(file));
+    }
+
+    #[test]
+    fn cached_cover_is_none_without_a_file_or_a_covers_dir() {
+        let covers = tempfile::tempdir().expect("temp covers dir");
+
+        assert_eq!(cached_cover(Some(covers.path()), 80_958_809), None);
+        assert_eq!(cached_cover(None, 80_958_809), None);
+    }
+
+    #[test]
+    fn protocol_track_carries_the_cover_path() {
+        let cover = PathBuf::from("/cache/aurlune/covers/80958809.jpg");
+
+        let track = track_row_to_protocol(&sample_row(80_958_809), Some(cover));
+
+        assert_eq!(
+            track.cover_path.as_deref(),
+            Some("/cache/aurlune/covers/80958809.jpg")
+        );
+        assert_eq!(track_row_to_protocol(&sample_row(1), None).cover_path, None);
+    }
 
     #[test]
     fn status_round_trips_through_its_sql_encoding() {

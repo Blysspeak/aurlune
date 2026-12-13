@@ -58,6 +58,7 @@ use tokio::sync::Semaphore;
 
 use crate::catalogue::settings::{self, SettingsError};
 use crate::catalogue::tracks::{self, TracksError};
+use crate::config;
 use crate::paths::{self, LayoutTrack};
 
 /// research.md: "first sync of ~1490 tracks in one night with 4 parallel downloads".
@@ -362,7 +363,7 @@ impl Downloader {
                 path: self.covers_dir.clone(),
                 source,
             })?;
-        let cover_path = self.covers_dir.join(format!("{track_id}.jpg"));
+        let cover_path = config::cover_file(&self.covers_dir, track_id);
         tokio::fs::write(&cover_path, &bytes)
             .await
             .map_err(|source| DownloaderError::Io {
