@@ -87,6 +87,16 @@ pub enum Command {
     Status,
     #[serde(rename = "subscribe")]
     Subscribe(SubscribeArgs),
+    /// Every liked track, newest like first: `{tracks: [track], live}`.
+    #[serde(rename = "likes.list")]
+    LikesList,
+    /// Plays `track_id` and queues the likes after it, in list order.
+    #[serde(rename = "likes.play")]
+    LikesPlay(LikesPlayArgs),
+    /// Starts My Wave ("Моя волна"); it plays until a track is picked by id,
+    /// a list is started, or playback stops.
+    #[serde(rename = "wave.start")]
+    WaveStart,
 }
 
 /// `play` args: no `track_id` resumes, or starts shuffle if stopped.
@@ -94,6 +104,12 @@ pub enum Command {
 pub struct PlayArgs {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub track_id: Option<i64>,
+}
+
+/// `likes.play` args.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LikesPlayArgs {
+    pub track_id: i64,
 }
 
 /// `seek` args.
@@ -637,22 +653,37 @@ mod tests {
                 }),
                 client: ClientKind::Tui,
             },
+            Request {
+                id: 33,
+                command: Command::LikesList,
+                client: ClientKind::Cli,
+            },
+            Request {
+                id: 34,
+                command: Command::LikesPlay(LikesPlayArgs { track_id: 42 }),
+                client: ClientKind::Cli,
+            },
+            Request {
+                id: 35,
+                command: Command::WaveStart,
+                client: ClientKind::Cli,
+            },
         ]
     }
 
     #[test]
     fn every_cmd_roundtrips() {
         let samples = samples();
-        // 30 Command variants, plus one extra LangOverride sample (lang: None)
+        // 33 Command variants, plus one extra LangOverride sample (lang: None)
         // and one extra Download sample (ByQuery) to cover both sub-shapes.
-        assert_eq!(samples.len(), 32);
+        assert_eq!(samples.len(), 35);
         let distinct_cmds: std::collections::HashSet<_> = samples
             .iter()
             .map(|req| serde_json::to_value(&req.command).unwrap()["cmd"].clone())
             .collect();
         assert_eq!(
             distinct_cmds.len(),
-            30,
+            33,
             "one sample per cmd in the contract"
         );
         for req in &samples {

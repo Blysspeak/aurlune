@@ -28,7 +28,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use aurlune_core::protocol::{Command, PlayArgs};
+use aurlune_core::protocol::{Command, PlayArgs, VolumeArgs};
 use serde_json::Value;
 
 use crate::client::{self, ClientKind};
@@ -67,6 +67,48 @@ pub async fn next(socket_path: PathBuf, json: bool) -> ExitCode {
 /// `lune prev`.
 pub async fn prev(socket_path: PathBuf, json: bool) -> ExitCode {
     run_playback_command(socket_path, json, Command::Prev).await
+}
+
+/// `lune wave`: start My Wave ("Моя волна").
+pub async fn wave(socket_path: PathBuf, json: bool) -> ExitCode {
+    run_playback_command(socket_path, json, Command::WaveStart).await
+}
+
+/// `lune volume [LEVEL]`: set the volume, 0..=100 of loudness as heard;
+/// bare prints the current one.
+pub async fn volume(socket_path: PathBuf, json: bool, level: Option<u8>) -> ExitCode {
+    let Some(level) = level else {
+        let mut daemon_client = match client::connect_or_report(&socket_path).await {
+            Ok(daemon_client) => daemon_client,
+            Err(code) => return code,
+        };
+        return match daemon_client.request(Command::State, ClientKind::Cli).await {
+            Ok(response) if response.ok => {
+                let volume = response
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("volume"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if json {
+                    println!("{}", serde_json::json!({ "volume": volume }));
+                } else {
+                    println!("volume: {volume}");
+                }
+                ExitCode::SUCCESS
+            }
+            Ok(response) => response
+                .error
+                .as_ref()
+                .map(client::report_error)
+                .unwrap_or(ExitCode::from(client::EXIT_GENERIC)),
+            Err(error) => {
+                eprintln!("error: volume request failed: {error}");
+                ExitCode::from(client::EXIT_GENERIC)
+            }
+        };
+    };
+    run_playback_command(socket_path, json, Command::Volume(VolumeArgs { level })).await
 }
 
 /// `lune now`: prints title, artists, album, `mm:ss / mm:ss`, source

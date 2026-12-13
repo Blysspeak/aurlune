@@ -25,6 +25,7 @@ use clap::{Parser, Subcommand};
 use commands::daemon::DaemonCommand;
 use commands::filter::FilterCommand;
 use commands::lang::LangCommand;
+use commands::likes::LikesCommand;
 use commands::mcp::McpCommand;
 use commands::queue::QueueCommand;
 
@@ -117,6 +118,20 @@ enum SubCommand {
         /// Track id; omit to unlike whatever is currently playing.
         id: Option<i64>,
     },
+    /// List every liked track, newest like first; `lune likes play <ID>`
+    /// plays one and carries on down the list.
+    Likes {
+        #[command(subcommand)]
+        action: Option<LikesCommand>,
+    },
+    /// Start My Wave ("Моя волна").
+    Wave,
+    /// Set the volume, 0-100 of loudness as heard (50 sounds half as loud
+    /// as 100); bare prints the current one.
+    Volume {
+        #[arg(value_parser = clap::value_parser!(u8).range(0..=100))]
+        level: Option<u8>,
+    },
     /// Show recent play history.
     History {
         /// Cap the number of rows shown.
@@ -163,6 +178,9 @@ async fn main() -> ExitCode {
         SubCommand::Add { ids } => commands::queue::add(socket_path, cli.json, ids).await,
         SubCommand::Like { id } => commands::like::like(socket_path, cli.json, id).await,
         SubCommand::Unlike { id } => commands::like::unlike(socket_path, cli.json, id).await,
+        SubCommand::Likes { action } => commands::likes::run(socket_path, cli.json, action).await,
+        SubCommand::Wave => commands::play::wave(socket_path, cli.json).await,
+        SubCommand::Volume { level } => commands::play::volume(socket_path, cli.json, level).await,
         SubCommand::History { limit } => commands::history::run(socket_path, cli.json, limit).await,
         SubCommand::Tui => tui::run(socket_path).await,
         SubCommand::Mcp { action } => commands::mcp::run(action),

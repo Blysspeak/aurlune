@@ -23,8 +23,8 @@ use std::time::Duration;
 use aurlune_core::catalogue::{db, settings};
 use aurlune_core::client::{ClientKind, ConnectOptions, connect};
 use aurlune_core::protocol::{
-    Command, ErrorCode, EventKind, LikeArgs, PlayArgs, QueueAddArgs, QueueRemoveArgs, Response,
-    SearchArgs, SeekArgs, VolumeArgs,
+    Command, ErrorCode, EventKind, LikeArgs, LikesPlayArgs, PlayArgs, QueueAddArgs,
+    QueueRemoveArgs, Response, SearchArgs, SeekArgs, VolumeArgs,
 };
 use aurlune_core::sync::runner::SyncRunner;
 use aurlune_core::yandex::client::YandexClient;
@@ -1043,4 +1043,82 @@ async fn like_and_unlike_round_trip_in_process() {
         "expected an error: {no_current_response:?}"
     );
     assert_eq!(error_code(&no_current_response), ErrorCode::NotFound);
+}
+
+/// The shell menu's commands: `likes.list` falls back to the catalogue
+/// when Yandex is down, `likes.play` plays the pick and queues the likes
+/// after it that can play from disk, and `volume` hands mpv the loudness
+/// curve while `state` keeps reporting the level asked for.
+#[tokio::test]
+async fn likes_list_likes_play_and_volume_round_trip_in_process() {
+    let (daemon, mut mpv_session) = TestDaemon::start().await;
+    insert_playable_track(&daemon.pool, 301, "One", "one.m4a").await;
+    insert_playable_track(&daemon.pool, 302, "Two", "two.m4a").await;
+    insert_track_without_file(&daemon.pool, 303, "Three").await;
+    insert_playable_track(&daemon.pool, 304, "Four", "four.m4a").await;
+    let mut client = daemon.connect().await;
+
+    // No Yandex mocks mounted: every request 404s, so the list is the
+    // catalogue's own, same liked_at everywhere, then id descending.
+    let list = client
+        .request(Command::LikesList, ClientKind::Cli)
+        .await
+        .expect("likes.list request");
+    assert!(list.ok, "likes.list response: {list:?}");
+    assert_eq!(state_data(&list)["live"], json!(false));
+    let ids: Vec<i64> = state_data(&list)["tracks"]
+        .as_array()
+        .expect("likes.list carries tracks")
+        .iter()
+        .filter_map(|track| track["id"].as_i64())
+        .collect();
+    assert_eq!(ids, vec![304, 303, 302, 301]);
+
+    let play_request = client.request(
+        Command::LikesPlay(LikesPlayArgs { track_id: 304 }),
+        ClientKind::Cli,
+    );
+    let mpv_side = async {
+        let request = mpv_session.next_request().await;
+        let request_id = request["request_id"].as_i64().expect("request id");
+        mpv_session.respond_success(request_id).await;
+        request
+    };
+    let (play, loadfile) = tokio::join!(play_request, mpv_side);
+    let play = play.expect("likes.play request");
+    assert!(play.ok, "likes.play response: {play:?}");
+    assert_eq!(loadfile["command"][0], json!("loadfile"));
+    assert!(
+        loadfile["command"][1]
+            .as_str()
+            .is_some_and(|path| path.ends_with("four.m4a")),
+        "likes.play loads the pick: {loadfile}"
+    );
+    assert_eq!(state_data(&play)["track"]["id"], json!(304));
+    // 303 has no file: data-model.md keeps it out of the queue.
+    let queued: Vec<i64> = sqlx::query_scalar("SELECT track_id FROM queue ORDER BY position")
+        .fetch_all(&daemon.pool)
+        .await
+        .expect("read the queue");
+    assert_eq!(queued, vec![302, 301]);
+
+    let volume_request = client.request(Command::Volume(VolumeArgs { level: 50 }), ClientKind::Cli);
+    let mpv_side = async {
+        let request = mpv_session.next_request().await;
+        let request_id = request["request_id"].as_i64().expect("request id");
+        mpv_session.respond_success(request_id).await;
+        request
+    };
+    let (volume, set_volume) = tokio::join!(volume_request, mpv_side);
+    let volume = volume.expect("volume request");
+    assert!(volume.ok, "volume response: {volume:?}");
+    assert_eq!(state_data(&volume)["volume"], json!(50));
+    assert_eq!(set_volume["command"][1], json!("volume"));
+    let mpv_level = set_volume["command"][2]
+        .as_f64()
+        .expect("mpv volume is a number");
+    assert!(
+        (mpv_level - 68.04).abs() < 0.01,
+        "50 of loudness is mpv volume 68, got {mpv_level}"
+    );
 }

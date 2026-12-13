@@ -11,12 +11,12 @@ Every request carries `client`; the daemon writes it into `started_by`, `added_b
 | cmd | args | data |
 |---|---|---|
 | ping | | `{version, uptime_s}` |
-| state | | `{status, track, position_ms, duration_ms, started_by, filter_non_russian, queue_len, volume}` |
+| state | | `{status, track, position_ms, duration_ms, started_by, filter_non_russian, queue_len, volume, can_autostart, wave}` |
 | play | `{track_id?}` | state; no arg = resume or start shuffle if stopped |
 | pause / toggle / stop | | state |
 | next / prev | | state |
 | seek | `{position_ms}` | state |
-| volume | `{level: 0..100}` | state |
+| volume | `{level: 0..100}` | state; `level` is loudness as heard (50 = half as loud as 100), mpv gets `100 * (level/100)^(5/9)` |
 | queue.list | | `{items: [{position, track}]}` |
 | queue.add | `{track_ids: []}` | queue.list |
 | queue.remove | `{position}` | queue.list |
@@ -24,6 +24,9 @@ Every request carries `client`; the daemon writes it into `started_by`, `added_b
 | search | `{text, limit?}` | `{items: [track]}` (local catalogue) |
 | search.yandex | `{text, limit?}` | `{items: [track_remote]}` |
 | like / unlike | `{track_id?}` | `{track_id, liked, remote: "ok" or "pending"}` |
+| likes.list | | `{tracks: [track], live}`; Yandex order, newest like first; `live: false` = Yandex unreachable, catalogue order |
+| likes.play | `{track_id}` | state; plays it, queue = the likes after it that have a file |
+| wave.start | | state; My Wave picks every next track until `play {track_id}`, `likes.play` or `stop`; clears the queue |
 | download | `{track_id, album_id?}` or `{yandex_query}` | `{track, bytes}` |
 | sync.run | | `{run_id}`; progress via events |
 | sync.status | | last sync_runs row |

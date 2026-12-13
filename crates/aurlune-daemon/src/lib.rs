@@ -18,5 +18,6 @@ pub mod mpv;
 pub mod notify;
 pub mod player;
 pub mod scheduler;
+pub mod wave;
 
 pub use control::{DaemonConfig, DaemonError, serve};

@@ -75,6 +75,9 @@ Global flags on every command: `--json` (machine-readable output),
 | `lune next` / `lune prev` | | 0 |
 | `lune now` | title, artists, album, mm:ss / mm:ss, source | 0; 3 if stopped |
 | `lune like [ID]` / `lune unlike [ID]` | local + Yandex; prints `pending` if offline | 0 |
+| `lune likes` / `lune likes play <ID>` | every like, newest first; play one and carry on down the list | 0 |
+| `lune wave` | start My Wave («Моя волна») | 0 |
+| `lune volume [0-100]` | loudness as heard: 50 sounds half as loud as 100 | 0 |
 | `lune queue` / `lune queue add <ID..>` / `lune queue rm <N>` / `lune queue clear` | | 0 |
 | `lune add <ID..>` | alias of queue add | 0 |
 | `lune search <text>` | local results with short ids | 0; 4 if none |
@@ -130,10 +133,16 @@ autostart when the player is stopped, or paused past the idle timeout.
   outbound writes it ever makes are likes/unlikes the user or Claude
   explicitly requested, through `lune like`/`lune unlike` or the `like`
   MCP tool.
+- **Streaming exception**: My Wave (`lune wave`) and likes not downloaded
+  yet are streamed. Fetching a track's audio, and asking for the next wave
+  batch, shows Yandex which tracks are requested; aurlune still sends no
+  play, skip or position events and no wave feedback, so the wave does not
+  learn from what aurlune plays.
 - **FR-027**: the Yandex OAuth token is read once from `~/.config/ym/token`
   and is never copied anywhere else, never logged, and never returned by
   any CLI command or MCP tool.
 
-No listening data leaves this machine.
+Apart from the streaming exception above, no listening data leaves this
+machine.
 
 License: MIT.
