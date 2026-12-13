@@ -58,6 +58,10 @@ use crate::yandex::models::{
 };
 use crate::yandex::search;
 
+mod live;
+
+pub use live::LiveError;
+
 /// Yandex batches full-track metadata lookups at most this many ids per
 /// call (research.md R1/R12; matches `yandex::likes::tracks_full`'s own
 /// `BATCH_SIZE` constant, kept local here since this method returns raw

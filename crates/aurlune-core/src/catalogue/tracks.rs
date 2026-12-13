@@ -386,6 +386,18 @@ pub async fn all(pool: &SqlitePool) -> Result<Vec<TrackRow>, TracksError> {
     rows.into_iter().map(row_to_track).collect()
 }
 
+/// Every liked track, most recently liked first. The offline stand-in for
+/// the Yandex-ordered list `SyncRunner::liked_tracks` returns: `liked_at`
+/// is when the catalogue first saw the like, so a whole first sync shares
+/// one timestamp and falls back to id order.
+pub async fn liked(pool: &SqlitePool) -> Result<Vec<TrackRow>, TracksError> {
+    let rows = sqlx::query("SELECT * FROM tracks WHERE liked = 1 ORDER BY liked_at DESC, id DESC")
+        .fetch_all(pool)
+        .await
+        .map_err(TracksError::Storage)?;
+    rows.into_iter().map(row_to_track).collect()
+}
+
 /// Sets the automatic `lang_class` (FR-013 classifier output), as opposed to
 /// [`set_lang_override`]'s manual override column. Called by
 /// `lang::recompute_all`; other callers should rarely need this directly.

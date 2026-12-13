@@ -184,6 +184,11 @@ impl Downloader {
         })
     }
 
+    /// Where covers are cached.
+    pub(crate) fn covers_dir(&self) -> &Path {
+        &self.covers_dir
+    }
+
     /// Points cover fetches at `scheme` (`"http"` for a local test server)
     /// instead of the production default `"https"`. Public rather than
     /// `#[cfg(test)]`-gated because this task's proof lives in
@@ -332,7 +337,11 @@ impl Downloader {
     /// by [`COVER_SIZE_TOKEN`], into `covers_dir/<track_id>.jpg`
     /// (research.md R4). Best-effort: callers should log and continue on
     /// error rather than fail the whole track download over missing art.
-    async fn fetch_cover(&self, track_id: i64, cover_uri: &str) -> Result<(), DownloaderError> {
+    pub(crate) async fn fetch_cover(
+        &self,
+        track_id: i64,
+        cover_uri: &str,
+    ) -> Result<(), DownloaderError> {
         let sized = cover_uri.replace("%%", COVER_SIZE_TOKEN);
         let url = format!("{}://{sized}", self.cover_scheme);
 
