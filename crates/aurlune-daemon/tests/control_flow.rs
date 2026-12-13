@@ -1121,4 +1121,37 @@ async fn likes_list_likes_play_and_volume_round_trip_in_process() {
         (mpv_level - 68.04).abs() < 0.01,
         "50 of loudness is mpv volume 68, got {mpv_level}"
     );
+
+    // Picking a like while paused: mpv keeps `pause` across `loadfile`, so
+    // the new track must be unpaused or it loads and stays silent.
+    let pause = request_with_mpv_call(
+        &mut client,
+        Command::Pause,
+        ClientKind::Cli,
+        &mut mpv_session,
+    )
+    .await;
+    assert!(pause.ok, "pause response: {pause:?}");
+    let play_request = client.request(
+        Command::LikesPlay(LikesPlayArgs { track_id: 302 }),
+        ClientKind::Cli,
+    );
+    let mpv_side = async {
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let request = tokio::time::timeout(Duration::from_secs(5), mpv_session.next_request())
+                .await
+                .expect("mpv got no unpause after loading the pick");
+            let request_id = request["request_id"].as_i64().expect("request id");
+            mpv_session.respond_success(request_id).await;
+            seen.push(request["command"].clone());
+        }
+        seen
+    };
+    let (play, seen) = tokio::join!(play_request, mpv_side);
+    let play = play.expect("likes.play request");
+    assert!(play.ok, "likes.play after pause: {play:?}");
+    assert_eq!(state_data(&play)["status"], json!("playing"));
+    assert_eq!(seen[0][0], json!("loadfile"));
+    assert_eq!(seen[1], json!(["set_property", "pause", false]));
 }

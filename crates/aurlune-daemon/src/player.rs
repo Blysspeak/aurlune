@@ -132,6 +132,11 @@ struct PlayerInner {
     /// Whether `current` has an actual `loadfile` sitting in the live mpv
     /// session -- see the module doc's "Restore never touches mpv" note.
     loaded_in_mpv: bool,
+    /// Whether this player left mpv's `pause` set ([`Player::pause`],
+    /// [`Player::stop`]). mpv keeps `pause` across `loadfile`, so
+    /// [`Player::start_track`] clears it, or a track picked while paused
+    /// would load and sit silent while the state says `playing`.
+    mpv_paused: bool,
     position_ms: i64,
     /// `Instant` of the last mpv-acknowledged transition into `Playing`,
     /// or `None` while paused/stopped -- see the module doc's
@@ -222,6 +227,7 @@ impl Player {
                 current_event_id: None,
                 event_started_at: None,
                 loaded_in_mpv: false,
+                mpv_paused: false,
                 position_ms: persisted.current_position_ms,
                 playing_since: None,
                 volume: persisted.volume,
@@ -267,8 +273,9 @@ impl Player {
                             tracing::warn!(%error, "auto-advance after eof failed");
                         }
                     }
-                    // A respawned mpv starts at its default volume.
+                    // A respawned mpv starts unpaused, at its default volume.
                     Ok(MpvEvent::Reconnected) => {
+                        player.inner.lock().await.mpv_paused = false;
                         if let Err(error) = player.apply_volume().await {
                             tracing::warn!(%error, "restoring the volume after an mpv respawn failed");
                         }
@@ -339,6 +346,7 @@ impl Player {
                 PlaybackStatus::Playing => return Ok(()),
                 PlaybackStatus::Paused if inner.loaded_in_mpv => {
                     self.mpv.set_pause(false).await?;
+                    inner.mpv_paused = false;
                     inner.status = PlaybackStatus::Playing;
                     inner.started_by = source.to_string();
                     inner.playing_since = Some(Instant::now());
@@ -385,6 +393,7 @@ impl Player {
             return Ok(());
         }
         self.mpv.set_pause(true).await?;
+        inner.mpv_paused = true;
         inner.position_ms = live_position_ms(&inner);
         inner.playing_since = None;
         inner.status = PlaybackStatus::Paused;
@@ -407,6 +416,7 @@ impl Player {
             return Ok(());
         }
         self.mpv.set_pause(true).await?;
+        inner.mpv_paused = true;
         inner.position_ms = live_position_ms(&inner);
         inner.playing_since = None;
         inner.status = PlaybackStatus::Stopped;
@@ -679,6 +689,10 @@ impl Player {
         };
 
         self.mpv.loadfile(&location, mode).await?;
+        if inner.mpv_paused {
+            self.mpv.set_pause(false).await?;
+            inner.mpv_paused = false;
+        }
 
         let now = Utc::now();
         let event_id = journal::start(&self.pool, track.id, source, now).await?;
