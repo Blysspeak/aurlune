@@ -55,6 +55,7 @@
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use chrono::{DateTime, Duration, Utc};
@@ -67,7 +68,7 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex, broadcast};
 
 use aurlune_core::catalogue::feedback::{self, FeedbackRow};
 use aurlune_core::catalogue::tracks::{self, TrackRow, TracksError};
@@ -86,6 +87,10 @@ use aurlune_core::yandex::likes::{self, RemoteOutcome};
 use aurlune_core::yandex::models::FullTrack;
 
 use crate::player::{Player, PlayerError};
+
+mod liked;
+
+use liked::{likes_list_response, likes_play_response};
 
 /// Everything [`serve`] needs to start the daemon: the two runtime paths
 /// it owns exclusively, an already-open catalogue pool, an already-built
@@ -156,6 +161,13 @@ struct AppState {
     player: Arc<Player>,
     started_at: Instant,
     event_bus: broadcast::Sender<Event>,
+    /// Track ids of the last `likes.list` answer, in its order: what
+    /// `likes.play` continues down, so the queue follows the list the
+    /// menu showed. Empty until the first `likes.list`.
+    likes_order: Mutex<Vec<i64>>,
+    /// Set while `likes.list`'s background cover fetch runs, so a second
+    /// menu open does not start another.
+    covers_running: AtomicBool,
 }
 
 /// Acquires the daemon lock, binds the control socket, then accepts
@@ -179,6 +191,8 @@ pub async fn serve(config: DaemonConfig) -> Result<(), DaemonError> {
         player: config.player,
         started_at: Instant::now(),
         event_bus,
+        likes_order: Mutex::new(Vec::new()),
+        covers_running: AtomicBool::new(false),
     });
 
     tracing::info!(socket = %config.socket_path.display(), "aurluned listening");
@@ -442,6 +456,14 @@ async fn dispatch(request: &Request, state: &Arc<AppState>) -> Response {
             feedback_add_response(request.id, args, &request.client.to_string(), &state.pool).await
         }
         Command::Download(args) => download_response(request.id, args, state).await,
+        Command::LikesList => likes_list_response(request.id, state).await,
+        Command::LikesPlay(args) => {
+            likes_play_response(request.id, args.track_id, &request.client, state).await
+        }
+        Command::WaveStart => match state.player.start_wave(&request.client.to_string()).await {
+            Ok(()) => state_response(request.id, state).await,
+            Err(error) => player_error_response(request.id, "wave.start", error),
+        },
         _ => not_implemented_response(request.id),
     };
 
@@ -639,7 +661,7 @@ async fn state_response(id: u64, state: &Arc<AppState>) -> Response {
 }
 
 /// Builds `{status, track, position_ms, duration_ms, started_by,
-/// filter_non_russian, queue_len, volume, can_autostart}`:
+/// filter_non_russian, queue_len, volume, can_autostart, wave}`:
 /// [`Player::snapshot`] for the in-memory half (status/track/position/
 /// volume), one `player_state` row for `started_by`/`filter_non_russian`/
 /// `paused_at` (persisted by every `Player::persist` call, so this is
@@ -685,6 +707,7 @@ async fn state_data(state: &Arc<AppState>) -> Result<Value, sqlx::Error> {
         "queue_len": queue_len,
         "can_autostart": can_autostart(snapshot.status, paused_at.as_deref(), idle_minutes),
         "volume": snapshot.volume,
+        "wave": state.player.wave_active().await,
     }))
 }
 
@@ -756,6 +779,7 @@ fn player_error_response(id: u64, context: &str, error: PlayerError) -> Response
     let code = match &error {
         PlayerError::TrackNotFound(_) | PlayerError::NothingToPlay => ErrorCode::NotFound,
         PlayerError::Mpv(_) => ErrorCode::MpvDead,
+        PlayerError::Live(_) => ErrorCode::Offline,
         PlayerError::Tracks(_)
         | PlayerError::Journal(_)
         | PlayerError::Settings(_)
@@ -1733,14 +1757,24 @@ async fn publish_events_for(command: &Command, response: &Response, state: &Arc<
             | Command::Prev
             | Command::Seek(_)
             | Command::Volume(_)
+            | Command::LikesPlay(_)
+            | Command::WaveStart
     );
     let changes_track = matches!(
         command,
-        Command::Play(_) | Command::Toggle | Command::Stop | Command::Next | Command::Prev
+        Command::Play(_)
+            | Command::Toggle
+            | Command::Stop
+            | Command::Next
+            | Command::Prev
+            | Command::LikesPlay(_)
+            | Command::WaveStart
     );
     let changes_queue = matches!(
         command,
         Command::Play(_)
+            | Command::LikesPlay(_)
+            | Command::WaveStart
             | Command::Next
             | Command::Prev
             | Command::QueueAdd(_)

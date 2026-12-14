@@ -58,6 +58,7 @@ use tokio::sync::Semaphore;
 
 use crate::catalogue::settings::{self, SettingsError};
 use crate::catalogue::tracks::{self, TracksError};
+use crate::config;
 use crate::paths::{self, LayoutTrack};
 
 /// research.md: "first sync of ~1490 tracks in one night with 4 parallel downloads".
@@ -181,6 +182,11 @@ impl Downloader {
             cover_scheme: "https",
             semaphore: Semaphore::new(MAX_CONCURRENT_DOWNLOADS),
         })
+    }
+
+    /// Where covers are cached.
+    pub(crate) fn covers_dir(&self) -> &Path {
+        &self.covers_dir
     }
 
     /// Points cover fetches at `scheme` (`"http"` for a local test server)
@@ -331,7 +337,11 @@ impl Downloader {
     /// by [`COVER_SIZE_TOKEN`], into `covers_dir/<track_id>.jpg`
     /// (research.md R4). Best-effort: callers should log and continue on
     /// error rather than fail the whole track download over missing art.
-    async fn fetch_cover(&self, track_id: i64, cover_uri: &str) -> Result<(), DownloaderError> {
+    pub(crate) async fn fetch_cover(
+        &self,
+        track_id: i64,
+        cover_uri: &str,
+    ) -> Result<(), DownloaderError> {
         let sized = cover_uri.replace("%%", COVER_SIZE_TOKEN);
         let url = format!("{}://{sized}", self.cover_scheme);
 
@@ -362,7 +372,7 @@ impl Downloader {
                 path: self.covers_dir.clone(),
                 source,
             })?;
-        let cover_path = self.covers_dir.join(format!("{track_id}.jpg"));
+        let cover_path = config::cover_file(&self.covers_dir, track_id);
         tokio::fs::write(&cover_path, &bytes)
             .await
             .map_err(|source| DownloaderError::Io {

@@ -70,8 +70,9 @@
 //!   point in that sequence and break or flake all of them.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
@@ -86,13 +87,16 @@ use tokio::task::JoinHandle;
 use aurlune_core::catalogue::journal::{self, JournalError};
 use aurlune_core::catalogue::settings::{self, SettingsError};
 use aurlune_core::catalogue::tracks::{self, PoolFilter, TrackRow, TracksError};
+use aurlune_core::config;
 use aurlune_core::protocol::{LangClass, Track};
+use aurlune_core::sync::runner::{LiveError, SyncRunner};
 
 use crate::mpris::{
     Desktop, NoopDesktop, PlayerControl, PlayerSnapshot, metadata_for_track, no_track_metadata,
 };
 use crate::mpv::{EndFileReason, LoadMode, Mpv, MpvError, MpvEvent};
 use crate::notify::{Notifier, TrackNotification};
+use crate::wave::Wave;
 
 /// Failure performing a playback command.
 #[derive(Debug, Error)]
@@ -113,6 +117,8 @@ pub enum PlayerError {
     TrackNotFound(i64),
     #[error("player_state.status holds a value outside its CHECK set: {0:?}")]
     CorruptStatus(String),
+    #[error("yandex: {0}")]
+    Live(#[from] LiveError),
 }
 
 /// In-memory playback state, protected by [`Player::inner`]'s mutex.
@@ -126,6 +132,11 @@ struct PlayerInner {
     /// Whether `current` has an actual `loadfile` sitting in the live mpv
     /// session -- see the module doc's "Restore never touches mpv" note.
     loaded_in_mpv: bool,
+    /// Whether this player left mpv's `pause` set ([`Player::pause`],
+    /// [`Player::stop`]). mpv keeps `pause` across `loadfile`, so
+    /// [`Player::start_track`] clears it, or a track picked while paused
+    /// would load and sit silent while the state says `playing`.
+    mpv_paused: bool,
     position_ms: i64,
     /// `Instant` of the last mpv-acknowledged transition into `Playing`,
     /// or `None` while paused/stopped -- see the module doc's
@@ -135,6 +146,9 @@ struct PlayerInner {
     volume: u8,
     filter_non_russian: bool,
     started_by: String,
+    /// My Wave while it is the source of the next track ([`Self::start_wave`]);
+    /// `None` is the usual queue-then-shuffle.
+    wave: Option<Wave>,
 }
 
 /// `player_state`'s single row, as read back by [`load_persisted_state`].
@@ -167,6 +181,14 @@ pub struct Player {
     /// [`Self::set_desktop`].
     desktop: Mutex<Box<dyn Desktop>>,
     inner: Mutex<PlayerInner>,
+    /// Where the sync downloader caches covers, set once by
+    /// [`Self::set_covers_dir`]. Unset (tests, headless runs) means no
+    /// track carries a cover, exactly as before covers were wired.
+    covers_dir: OnceLock<PathBuf>,
+    /// Yandex, set once by [`Self::set_remote`]: My Wave, and a stream for a
+    /// track with no local file. Unset (tests, headless runs) means neither,
+    /// exactly as before the menu needed them.
+    remote: OnceLock<Arc<SyncRunner>>,
     /// See the module doc's "fire-and-forget" note: lets a `&self`
     /// `PlayerControl` method reach an owned `Arc<Player>` to spawn work
     /// on, without needing one passed in.
@@ -205,12 +227,16 @@ impl Player {
                 current_event_id: None,
                 event_started_at: None,
                 loaded_in_mpv: false,
+                mpv_paused: false,
                 position_ms: persisted.current_position_ms,
                 playing_since: None,
                 volume: persisted.volume,
                 filter_non_russian: persisted.filter_non_russian,
                 started_by: persisted.started_by.unwrap_or_else(|| "auto".to_string()),
+                wave: None,
             }),
+            covers_dir: OnceLock::new(),
+            remote: OnceLock::new(),
             self_weak: weak.clone(),
         }))
     }
@@ -247,6 +273,13 @@ impl Player {
                             tracing::warn!(%error, "auto-advance after eof failed");
                         }
                     }
+                    // A respawned mpv starts unpaused, at its default volume.
+                    Ok(MpvEvent::Reconnected) => {
+                        player.inner.lock().await.mpv_paused = false;
+                        if let Err(error) = player.apply_volume().await {
+                            tracing::warn!(%error, "restoring the volume after an mpv respawn failed");
+                        }
+                    }
                     Ok(_other) => {}
                     Err(RecvError::Lagged(_)) => continue,
                     Err(RecvError::Closed) => return,
@@ -265,10 +298,46 @@ impl Player {
         *self.desktop.lock().await = desktop;
     }
 
+    /// Points the player at the cover cache (`config::covers_dir`), so the
+    /// current track's cached cover reaches MPRIS (`mpris:artUrl`), the
+    /// control protocol's `track.cover_path` and the track-change
+    /// notification. Called once from `main.rs`, like [`Self::set_desktop`];
+    /// a second call keeps the first directory.
+    pub fn set_covers_dir(&self, dir: PathBuf) {
+        let _ = self.covers_dir.set(dir);
+    }
+
+    /// Wires Yandex in for My Wave and streaming. Called once from
+    /// `main.rs`; a second call keeps the first runner.
+    pub fn set_remote(&self, runner: Arc<SyncRunner>) {
+        let _ = self.remote.set(runner);
+    }
+
+    /// The control-protocol `track` for `row`, with its cached cover.
+    pub fn protocol_track(&self, row: &TrackRow) -> Track {
+        track_row_to_protocol(row, self.cover_of(row.id))
+    }
+
+    /// Hands mpv the persisted volume. mpv starts every process at 100, so
+    /// `main.rs` calls this once mpv is up and the event loop again after
+    /// each respawn.
+    pub async fn apply_volume(&self) -> Result<(), PlayerError> {
+        let level = self.inner.lock().await.volume;
+        self.mpv
+            .set_property("volume", json!(mpv_volume(level)))
+            .await?;
+        Ok(())
+    }
+
+    /// The cached cover of `track_id`, when the sync downloader fetched one.
+    fn cover_of(&self, track_id: i64) -> Option<PathBuf> {
+        cached_cover(self.covers_dir.get().map(PathBuf::as_path), track_id)
+    }
+
     /// `play {track_id?}`: no id resumes (or reloads a restored-but-never-
     /// loaded track), or starts shuffle if stopped; an explicit id always
     /// switches to that track, bypassing the shuffle filter entirely (it
-    /// never consults [`Self::select_next`]).
+    /// never consults [`Self::select_next`]) and ending My Wave.
     pub async fn play(&self, track_id: Option<i64>, source: &str) -> Result<(), PlayerError> {
         let mut inner = self.inner.lock().await;
 
@@ -277,6 +346,7 @@ impl Player {
                 PlaybackStatus::Playing => return Ok(()),
                 PlaybackStatus::Paused if inner.loaded_in_mpv => {
                     self.mpv.set_pause(false).await?;
+                    inner.mpv_paused = false;
                     inner.status = PlaybackStatus::Playing;
                     inner.started_by = source.to_string();
                     inner.playing_since = Some(Instant::now());
@@ -289,6 +359,7 @@ impl Player {
         }
 
         let track = if let Some(id) = track_id {
+            inner.wave = None;
             tracks::by_id(&self.pool, id)
                 .await?
                 .ok_or(PlayerError::TrackNotFound(id))?
@@ -298,12 +369,12 @@ impl Player {
             match inner.current.clone() {
                 Some(track) => track,
                 None => self
-                    .select_next(inner.filter_non_russian)
+                    .select_next(&mut inner)
                     .await?
                     .ok_or(PlayerError::NothingToPlay)?,
             }
         } else {
-            self.select_next(inner.filter_non_russian)
+            self.select_next(&mut inner)
                 .await?
                 .ok_or(PlayerError::NothingToPlay)?
         };
@@ -322,6 +393,7 @@ impl Player {
             return Ok(());
         }
         self.mpv.set_pause(true).await?;
+        inner.mpv_paused = true;
         inner.position_ms = live_position_ms(&inner);
         inner.playing_since = None;
         inner.status = PlaybackStatus::Paused;
@@ -344,6 +416,7 @@ impl Player {
             return Ok(());
         }
         self.mpv.set_pause(true).await?;
+        inner.mpv_paused = true;
         inner.position_ms = live_position_ms(&inner);
         inner.playing_since = None;
         inner.status = PlaybackStatus::Stopped;
@@ -352,6 +425,7 @@ impl Player {
         inner.event_started_at = None;
         inner.loaded_in_mpv = false;
         inner.position_ms = 0;
+        inner.wave = None;
         self.persist(&inner).await?;
         self.push_track_changed(PlaybackStatus::Stopped, None).await;
         Ok(())
@@ -422,15 +496,46 @@ impl Player {
         Ok(())
     }
 
+    /// `volume {level}`: `level` is loudness as heard, 0..=100, and is what
+    /// `state` and MPRIS `Volume` report; mpv gets it through [`mpv_volume`].
     pub async fn set_volume(&self, level: u8) -> Result<(), PlayerError> {
         let mut inner = self.inner.lock().await;
         let clamped = level.min(100);
         self.mpv
-            .set_property("volume", json!(f64::from(clamped)))
+            .set_property("volume", json!(mpv_volume(clamped)))
             .await?;
         inner.volume = clamped;
         self.persist(&inner).await?;
+        self.push_properties_changed(vec![Property::Volume(f64::from(clamped) / 100.0)])
+            .await;
         Ok(())
+    }
+
+    /// `wave.start`: My Wave becomes the source of every next track until
+    /// a track is played by id, a list is started or playback stops. The
+    /// queue is cleared first: it outranks the wave in [`Self::select_next`],
+    /// and a list started from the menu fills it with hundreds of likes.
+    pub async fn start_wave(&self, source: &str) -> Result<(), PlayerError> {
+        let mut inner = self.inner.lock().await;
+        sqlx::query("DELETE FROM queue").execute(&self.pool).await?;
+        inner.wave = Some(Wave::default());
+        let track = match self.select_next(&mut inner).await {
+            Ok(Some(track)) => track,
+            Ok(None) => {
+                inner.wave = None;
+                return Err(PlayerError::NothingToPlay);
+            }
+            Err(error) => {
+                inner.wave = None;
+                return Err(error);
+            }
+        };
+        if inner.current_event_id.is_some() {
+            self.close_current(&mut inner, CloseOutcome::Skipped)
+                .await?;
+        }
+        self.start_track(&mut inner, track, LoadMode::Replace, source)
+            .await
     }
 
     /// `filter.set {non_russian_only}` (T030, control.rs): flips the
@@ -452,10 +557,18 @@ impl Player {
         let inner = self.inner.lock().await;
         PlayerSnapshot {
             status: inner.status,
-            track: inner.current.as_ref().map(track_row_to_protocol),
+            track: inner
+                .current
+                .as_ref()
+                .map(|row| track_row_to_protocol(row, self.cover_of(row.id))),
             position_ms: live_position_ms(&inner),
             volume: inner.volume,
         }
+    }
+
+    /// Whether My Wave picks the next track (`state.wave`).
+    pub async fn wave_active(&self) -> bool {
+        self.inner.lock().await.wave.is_some()
     }
 
     /// Whether the supervised mpv IPC session is currently connected
@@ -485,7 +598,7 @@ impl Player {
         inner: &mut PlayerInner,
         source: &str,
     ) -> Result<(), PlayerError> {
-        match self.select_next(inner.filter_non_russian).await? {
+        match self.select_next(inner).await? {
             Some(track) => {
                 // Only the eof-triggered auto-advance gets the gapless
                 // one-ahead `append-play` scheme (research.md R2); a
@@ -506,6 +619,7 @@ impl Player {
                 inner.loaded_in_mpv = false;
                 inner.position_ms = 0;
                 inner.playing_since = None;
+                inner.wave = None;
                 self.persist(inner).await?;
                 self.push_track_changed(PlaybackStatus::Stopped, None).await;
                 Ok(())
@@ -513,11 +627,11 @@ impl Player {
         }
     }
 
-    /// Queue pop, else uniformly-random shuffle from `pool(filter)`
-    /// (FR-012a). A queued track with no file (or since removed from the
-    /// catalogue) is dropped and the queue keeps draining rather than
-    /// failing the whole selection.
-    async fn select_next(&self, filter_non_russian: bool) -> Result<Option<TrackRow>, PlayerError> {
+    /// Queue pop, else the next track of My Wave while it plays, else a
+    /// uniformly-random shuffle from `pool(filter)` (FR-012a). A queued
+    /// track with no file (or since removed from the catalogue) is dropped
+    /// and the queue keeps draining rather than failing the whole selection.
+    async fn select_next(&self, inner: &mut PlayerInner) -> Result<Option<TrackRow>, PlayerError> {
         loop {
             let Some(track_id) = pop_queue_head(&self.pool).await? else {
                 break;
@@ -529,8 +643,15 @@ impl Player {
             }
         }
 
+        if let Some(wave) = inner.wave.as_mut() {
+            let Some(remote) = self.remote.get() else {
+                return Ok(None);
+            };
+            return Ok(wave.next(remote).await?);
+        }
+
         let filter = PoolFilter {
-            lang: filter_non_russian.then_some(LangClass::Other),
+            lang: inner.filter_non_russian.then_some(LangClass::Other),
         };
         let candidates = tracks::pool(&self.pool, filter).await?;
         if candidates.is_empty() {
@@ -551,14 +672,27 @@ impl Player {
         mode: LoadMode,
         source: &str,
     ) -> Result<(), PlayerError> {
-        let Some(relative_path) = track.file_path.clone() else {
-            return Err(PlayerError::TrackNotFound(track.id));
+        let location = match track.file_path.clone() {
+            Some(relative_path) => {
+                let collection_root = settings::get_collection_root(&self.pool).await?;
+                collection_root
+                    .join(relative_path)
+                    .to_string_lossy()
+                    .into_owned()
+            }
+            // Not downloaded yet (a like newer than the last sync, a wave
+            // track): stream it, when Yandex is wired in.
+            None => match self.remote.get() {
+                Some(remote) => remote.stream_url(track.id, track.album_id).await?,
+                None => return Err(PlayerError::TrackNotFound(track.id)),
+            },
         };
-        let collection_root = settings::get_collection_root(&self.pool).await?;
-        let absolute_path = collection_root.join(relative_path);
-        let absolute_path = absolute_path.to_string_lossy().into_owned();
 
-        self.mpv.loadfile(&absolute_path, mode).await?;
+        self.mpv.loadfile(&location, mode).await?;
+        if inner.mpv_paused {
+            self.mpv.set_pause(false).await?;
+            inner.mpv_paused = false;
+        }
 
         let now = Utc::now();
         let event_id = journal::start(&self.pool, track.id, source, now).await?;
@@ -634,7 +768,7 @@ impl Player {
             track.title.clone(),
             track.artists.join(", "),
             track.album.clone(),
-            None,
+            self.cover_of(track.id),
         );
         let mut notifier = self.notifier.lock().await;
         if let Err(error) = notifier.notify(&notification).await {
@@ -649,7 +783,7 @@ impl Player {
     /// `Playing` and clearing one always lands on `Stopped` (FIX-MPRIS).
     async fn push_track_changed(&self, status: PlaybackStatus, track: Option<&TrackRow>) {
         let metadata = track
-            .map(|track| metadata_for_track(&track_row_to_protocol(track)))
+            .map(|track| metadata_for_track(&track_row_to_protocol(track, self.cover_of(track.id))))
             .unwrap_or_else(no_track_metadata);
         self.push_properties_changed(vec![
             Property::Metadata(metadata),
@@ -950,6 +1084,19 @@ fn splitmix64(seed: u64) -> u64 {
 /// slow poller never reports past the end of the file. See the module
 /// doc's "`position_ms` is a wall-clock anchor" bullet for why this reads
 /// a clock instead of an observed mpv property.
+/// mpv's `volume` for a `level` that is linear in loudness as heard.
+///
+/// Loudness follows sound pressure to the power 0.6 (Stevens' power law:
+/// every -10 dB halves it), and mpv scales pressure by `(volume/100)^3`. So
+/// for `level/100` to be the fraction of full loudness, mpv needs
+/// `100 * (level/100)^(1/(0.6*3))`: 50 sounds half as loud as 100
+/// (-10 dB, mpv 68), 20 is -23 dB (mpv 41), where passing `level` straight
+/// through made 20 a near-silent -42 dB.
+fn mpv_volume(level: u8) -> f64 {
+    let fraction = f64::from(level.min(100)) / 100.0;
+    100.0 * fraction.powf(5.0 / 9.0)
+}
+
 fn live_position_ms(inner: &PlayerInner) -> i64 {
     let elapsed_ms = inner
         .playing_since
@@ -962,11 +1109,18 @@ fn live_position_ms(inner: &PlayerInner) -> i64 {
     }
 }
 
-/// Maps a catalogue row to the control-protocol `track` DTO. `cover_path`
-/// is always `None` here -- resolving the cached cover file belongs to
-/// whichever task wires that cache into the control protocol, not to this
-/// module.
-fn track_row_to_protocol(row: &TrackRow) -> Track {
+/// `covers_dir/<track_id>.jpg` when that file exists, else `None`: covers
+/// come only from what the sync downloader already cached. Fetching one at
+/// play time would tell Yandex what is being heard (README, FR-026).
+fn cached_cover(covers_dir: Option<&Path>, track_id: i64) -> Option<PathBuf> {
+    let path = config::cover_file(covers_dir?, track_id);
+    path.is_file().then_some(path)
+}
+
+/// Maps a catalogue row to the control-protocol `track` DTO, with `cover`
+/// (see [`cached_cover`]) as `cover_path`. A path that is not UTF-8 cannot
+/// travel as a JSON string or a `file://` URL, so it is dropped.
+fn track_row_to_protocol(row: &TrackRow, cover: Option<PathBuf>) -> Track {
     Track {
         id: row.id,
         album_id: row.album_id,
@@ -982,13 +1136,73 @@ fn track_row_to_protocol(row: &TrackRow) -> Track {
         liked: row.liked,
         source: row.source,
         file_present: row.file_path.is_some(),
-        cover_path: None,
+        cover_path: cover.and_then(|path| path.to_str().map(str::to_owned)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aurlune_core::protocol::TrackSource;
+
+    fn sample_row(id: i64) -> TrackRow {
+        TrackRow {
+            id,
+            album_id: 7,
+            title: "Prayer".to_string(),
+            artists: vec!["Neil Cowley".to_string()],
+            album: None,
+            genre: None,
+            year: None,
+            duration_ms: Some(352_000),
+            explicit: false,
+            has_lyrics: false,
+            lyrics_lang: None,
+            cover_uri: None,
+            lang_class: LangClass::Other,
+            lang_override: None,
+            liked: true,
+            liked_at: None,
+            unliked_at: None,
+            source: TrackSource::Sync,
+            added_at: "2026-12-14T00:00:00Z".to_string(),
+            file_path: Some("/music/prayer.m4a".to_string()),
+            codec: None,
+            bitrate_kbps: None,
+            size_bytes: None,
+            downloaded_at: None,
+        }
+    }
+
+    #[test]
+    fn cached_cover_is_the_downloaded_file_of_that_track() {
+        let covers = tempfile::tempdir().expect("temp covers dir");
+        let file = covers.path().join("80958809.jpg");
+        std::fs::write(&file, b"jpg").expect("write a cover");
+
+        assert_eq!(cached_cover(Some(covers.path()), 80_958_809), Some(file));
+    }
+
+    #[test]
+    fn cached_cover_is_none_without_a_file_or_a_covers_dir() {
+        let covers = tempfile::tempdir().expect("temp covers dir");
+
+        assert_eq!(cached_cover(Some(covers.path()), 80_958_809), None);
+        assert_eq!(cached_cover(None, 80_958_809), None);
+    }
+
+    #[test]
+    fn protocol_track_carries_the_cover_path() {
+        let cover = PathBuf::from("/cache/aurlune/covers/80958809.jpg");
+
+        let track = track_row_to_protocol(&sample_row(80_958_809), Some(cover));
+
+        assert_eq!(
+            track.cover_path.as_deref(),
+            Some("/cache/aurlune/covers/80958809.jpg")
+        );
+        assert_eq!(track_row_to_protocol(&sample_row(1), None).cover_path, None);
+    }
 
     #[test]
     fn status_round_trips_through_its_sql_encoding() {
@@ -1006,6 +1220,27 @@ mod tests {
     fn corrupt_status_text_is_reported_not_panicked_on() {
         let err = status_from_sql("dancing").expect_err("unknown status must error");
         assert!(matches!(err, PlayerError::CorruptStatus(text) if text == "dancing"));
+    }
+
+    /// Gain mpv applies at `level`, in dB: mpv's own cubic curve.
+    fn gain_db(level: u8) -> f64 {
+        20.0 * (mpv_volume(level) / 100.0).powi(3).log10()
+    }
+
+    #[test]
+    fn volume_level_is_linear_in_loudness() {
+        assert_eq!(mpv_volume(0), 0.0);
+        assert!((mpv_volume(100) - 100.0).abs() < 1e-9);
+        assert!(
+            (gain_db(50) + 10.0).abs() < 0.1,
+            "half the loudness is -10 dB"
+        );
+        assert!((gain_db(25) + 20.0).abs() < 0.1, "a quarter is -20 dB");
+        assert!(
+            gain_db(20) > -24.0,
+            "20 must stay well above the old -42 dB"
+        );
+        assert_eq!(mpv_volume(250), mpv_volume(100));
     }
 
     #[test]

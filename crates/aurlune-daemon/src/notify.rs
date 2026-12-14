@@ -26,7 +26,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
-use notify_rust::Notification;
+use notify_rust::{Notification, Timeout};
 use thiserror::Error;
 
 /// The pieces of a track a notification bubble shows. Deliberately a
@@ -83,6 +83,12 @@ fn build_notification(track: &TrackNotification, replaces_id: Option<u32>) -> No
     notification
         .appname("aurlune")
         .summary(&track.title)
+        // Without an explicit timeout notify-rust sends expire_timeout = -1,
+        // which hands the decision to the notification server; KDE keeps a
+        // bubble carrying an image around far longer than a track change is
+        // worth reading. A track change is glanceable, not something to
+        // dismiss by hand.
+        .timeout(Timeout::Milliseconds(3000))
         .body(&track.body());
 
     if let Some(cover_path) = &track.cover_path {
@@ -227,6 +233,11 @@ mod tests {
 
         assert_eq!(notification.summary, "Track title");
         assert_eq!(notification.body, "Artist One \u{2014} Album Name");
+        assert_eq!(
+            notification.timeout,
+            Timeout::Milliseconds(3000),
+            "a track change must expire on its own, not sit until dismissed"
+        );
         assert!(
             notification.hints.iter().any(|hint| matches!(
                 hint,

@@ -36,7 +36,7 @@ async fn main() -> anyhow::Result<()> {
         yandex,
         token,
         collection_root,
-        covers_dir,
+        covers_dir.clone(),
     )?);
 
     // T025: the real player -- a supervised `mpv` session (research.md R2)
@@ -48,7 +48,13 @@ async fn main() -> anyhow::Result<()> {
     let notifications_enabled = settings::get_notifications(&pool).await?;
     let notifier = Box::new(DesktopNotifier::new(notifications_enabled));
     let player = Player::start(pool.clone(), mpv, notifier).await?;
+    player.set_covers_dir(covers_dir);
+    player.set_remote(Arc::clone(&sync_runner));
     player.spawn_event_loop();
+    // mpv starts at its own default volume, not the persisted one.
+    if let Err(error) = player.apply_volume().await {
+        tracing::warn!(%error, "could not hand mpv the persisted volume");
+    }
 
     // FIX-MPRIS: registers org.mpris.MediaPlayer2.aurlune on the session
     // bus, sharing this same `player` (an `Arc` clone, via `Arc<Player>`'s

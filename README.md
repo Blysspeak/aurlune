@@ -1,23 +1,24 @@
 # aurlune
 
-Local-first player and sync daemon for Yandex Music on Linux (KDE Plasma, Wayland).
+Local-first player and sync daemon for Yandex Music on Linux: any desktop with
+a freedesktop notification server and MPRIS (KDE Plasma, Hyprland/Omarchy).
 
 - `aurlune-core` — library: Yandex API client, sync, SQLite catalogue
-- `aurluned` — daemon: mpv over IPC, MPRIS, KDE notifications, nightly sync
+- `aurluned` — daemon: mpv over IPC, MPRIS, desktop notifications, nightly sync
 - `lune` — CLI: play / pause / next / prev / like / queue / search / now / sync / status / tui
 - `aurlune-mcp` — MCP server for Claude: control, taste profile, mood picks
 
 ## Install
 
 ```bash
-cargo install --path crates/aurlune-daemon    # aurluned
-cargo install --path crates/aurlune-cli       # lune
-cargo install --path crates/aurlune-mcp       # aurlune-mcp
+cargo install --locked --root ~/.local --path crates/aurlune-daemon    # aurluned
+cargo install --locked --root ~/.local --path crates/aurlune-cli       # lune
+cargo install --locked --root ~/.local --path crates/aurlune-mcp       # aurlune-mcp
 ```
 
-`cargo install` places binaries in `~/.cargo/bin`; make sure it is on `PATH`
-(or symlink each binary into `~/.local/bin` — the systemd unit below expects
-`aurluned` at `%h/.local/bin/aurluned`).
+`--root ~/.local` puts the binaries in `~/.local/bin`, where the systemd unit
+below expects `aurluned` (`%h/.local/bin/aurluned`); make sure that directory
+is on `PATH`.
 
 Copy the systemd user unit and enable the daemon:
 
@@ -58,8 +59,9 @@ against the 25 GiB budget.
    and the 25 GiB budget are both changeable settings). A second `lune sync`
    right after should report zero new tracks — everything already on disk is
    left alone.
-4. `lune play` starts shuffling the collection; media keys, the Plasma tray
-   widget and `lune next`/`lune prev`/`lune now` all control the same daemon.
+4. `lune play` starts shuffling the collection; media keys, any MPRIS widget
+   of the desktop shell and `lune next`/`lune prev`/`lune now` all control
+   the same daemon.
 
 ## CLI
 
@@ -73,6 +75,9 @@ Global flags on every command: `--json` (machine-readable output),
 | `lune next` / `lune prev` | | 0 |
 | `lune now` | title, artists, album, mm:ss / mm:ss, source | 0; 3 if stopped |
 | `lune like [ID]` / `lune unlike [ID]` | local + Yandex; prints `pending` if offline | 0 |
+| `lune likes` / `lune likes play <ID>` | every like, newest first; play one and carry on down the list | 0 |
+| `lune wave` | start My Wave («Моя волна») | 0 |
+| `lune volume [0-100]` | loudness as heard: 50 sounds half as loud as 100 | 0 |
 | `lune queue` / `lune queue add <ID..>` / `lune queue rm <N>` / `lune queue clear` | | 0 |
 | `lune add <ID..>` | alias of queue add | 0 |
 | `lune search <text>` | local results with short ids | 0; 4 if none |
@@ -128,10 +133,16 @@ autostart when the player is stopped, or paused past the idle timeout.
   outbound writes it ever makes are likes/unlikes the user or Claude
   explicitly requested, through `lune like`/`lune unlike` or the `like`
   MCP tool.
+- **Streaming exception**: My Wave (`lune wave`) and likes not downloaded
+  yet are streamed. Fetching a track's audio, and asking for the next wave
+  batch, shows Yandex which tracks are requested; aurlune still sends no
+  play, skip or position events and no wave feedback, so the wave does not
+  learn from what aurlune plays.
 - **FR-027**: the Yandex OAuth token is read once from `~/.config/ym/token`
   and is never copied anywhere else, never logged, and never returned by
   any CLI command or MCP tool.
 
-No listening data leaves this machine.
+Apart from the streaming exception above, no listening data leaves this
+machine.
 
 License: MIT.
